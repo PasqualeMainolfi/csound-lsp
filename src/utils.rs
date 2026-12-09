@@ -1,4 +1,5 @@
 #![allow(unused)]
+use crate::assets::manual_page_url;
 use crate::parser;
 use std::path::{Path, PathBuf};
 use std::io;
@@ -112,7 +113,7 @@ pub enum PVersionAge {
     Same
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PVersion {
     pub major: u32,
     pub minor: u32,
@@ -317,6 +318,14 @@ pub fn unused_message_from_kind(nkind: &str) -> String {
     }
 }
 
+pub fn op_with_manual_link(name: &str, doc: &str) -> String {
+    format!("[Open in Csound Manual ↗]({})\n\n{}", manual_page_url("opcodes", name), doc)
+}
+
+pub fn sg_with_manual_link(name: &str, doc: &str) -> String {
+    format!("[Open in Csound Manual ↗]({})\n\n{}", manual_page_url("scoregens", name), doc)
+}
+
 pub fn hover_helper(doc: String) -> Hover {
     Hover {
         contents: HoverContents::Markup(MarkupContent {
@@ -324,5 +333,65 @@ pub fn hover_helper(doc: String) -> Hover {
             value: doc,
         }),
         range: None,
+    }
+}
+
+pub fn get_gen_key(node: Node, text: &str) -> Option<String> {
+    let mut pf = node;
+    let ngen = loop {
+        let p = pf.parent()?;
+        if p.kind() == "score_statement_func" { break p; }
+        pf = p;
+    };
+
+    let mut cursor = ngen.walk();
+    let pfield_gen = ngen.children_by_field_name("pfield", &mut cursor).nth(1)?;
+    if pfield_gen != pf { return None; }
+
+    let s = parser::get_node_name(pfield_gen, &text.to_string())?;
+    // `[10]`: a single number in brackets is still the GEN number
+    let s = s.trim();
+    let s = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(s);
+    let st = s.trim().trim_start_matches('-').trim_start();
+    if let Some(name) = st.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(format!("gen{}", name));
+    }
+    st.parse::<u32>().ok().map(|v| format!("gen{:02}", v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tree_sitter::Point;
+
+    // GEN key hovered at `column` of the `row`-th line
+    fn gen_key_at(text: &str, row: usize, column: usize) -> Option<String> {
+        let parsed = parser::parse_doc(&text.to_string(), None);
+        let node = parser::find_node_at_point(&parsed.tree, Point { row, column })?;
+        get_gen_key(node, text)
+    }
+
+    #[test]
+    fn gen_key_of_the_hovered_pfield() {
+        let text = "<CsoundSynthesizer>\n<CsScore>\n\
+            f 1 0 1024 10 1\n\
+            f1 0 1024 -10 1\n\
+            f 2 0 0 1 \"file.wav\" 0 0 0\n\
+            f 4 0 1024 \"tanh\" -1 1 0\n\
+            f 5 0 1024 [10] 1\n\
+            f 6 0 1024 [-7] 1\n\
+            f 7 0 1024 [10+1] 1\n\
+            </CsScore>\n</CsoundSynthesizer>\n";
+
+        assert_eq!(gen_key_at(text, 2, 11).as_deref(), Some("gen10"));
+        assert_eq!(gen_key_at(text, 2, 14), None, "p5 is not the GEN number");
+        assert_eq!(gen_key_at(text, 3, 10).as_deref(), Some("gen10"), "the minus of a GEN without normalization");
+        assert_eq!(gen_key_at(text, 3, 11).as_deref(), Some("gen10"));
+        assert_eq!(gen_key_at(text, 4, 8).as_deref(), Some("gen01"));
+        assert_eq!(gen_key_at(text, 4, 12), None, "the file name of GEN01");
+        assert_eq!(gen_key_at(text, 5, 12).as_deref(), Some("gentanh"));
+        assert_eq!(gen_key_at(text, 6, 12).as_deref(), Some("gen10"), "a single number in brackets");
+        assert_eq!(gen_key_at(text, 7, 13).as_deref(), Some("gen07"));
+        assert_eq!(gen_key_at(text, 8, 12), None, "an expression is not resolved");
     }
 }

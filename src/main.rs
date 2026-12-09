@@ -4,7 +4,9 @@ mod parser;
 mod utils;
 mod assets;
 mod resolve_udos;
-mod resolve_pulgins;
+mod resolve_plugins;
+mod resolve_cabbage;
+mod code_action;
 
 use tower_lsp::{ LspService, Server };
 use server::Backend;

@@ -1,6 +1,6 @@
 use crate::parser::{ UdoType, VarDataType };
 use crate::{
-    assets, completion, parser, resolve_pulgins, resolve_udos, utils
+    assets, code_action, completion, parser, resolve_cabbage, resolve_plugins, resolve_udos, utils
 };
 
 use ropey::Rope;
@@ -20,6 +20,21 @@ const GLOBAL_TEMP_DIR: &str = "csound-lsp_temp_folder";
 
 fn listing_cache_dir() -> PathBuf {
     std::env::temp_dir().join(GLOBAL_TEMP_DIR)
+}
+
+// Manual structs, those of the installed Cabbage that the manual lacks, then the plugin ones.
+fn known_types(
+    jr: &assets::CsoundJsonData,
+    plugin_types: &resolve_plugins::ListedStructs,
+    cabbage: Option<&resolve_cabbage::CabbageInstall>
+) -> HashMap<String, parser::UserDefinedType> {
+    let mut types = jr.known_types(plugin_types);
+    if let Some(manifest) = cabbage.and_then(|c| c.manifest.as_ref()) {
+        for (name, udt) in manifest.structs.iter() {
+            types.entry(name.clone()).or_insert_with(|| udt.clone());
+        }
+    }
+    types
 }
 
 pub struct CurrentDocument {
@@ -135,24 +150,40 @@ pub struct Backend {
     opcodes: Arc<RwLock<HashMap<String, String>>>,
     json_reference_completion_list: Arc<RwLock<assets::CsoundJsonData>>,
     manual_temp_path: Arc<RwLock<PathBuf>>,
-    plugins_opcodes: Arc<RwLock<HashMap<String, resolve_pulgins::CsoundPlugin>>>,
+    plugins_opcodes: Arc<RwLock<HashMap<String, resolve_plugins::CsoundPlugin>>>,
+    scoregens: Arc<RwLock<HashMap<String, String>>>,
     queries: Arc<RwLock<parser::Queries>>,
     // manual and plugins are loaded in the background after `initialized`
     resources_ready: Arc<AtomicBool>,
     settings: Arc<RwLock<CsoundSettings>>,
     // types registered by the plugins, from `csound --list-structs`
-    plugin_types: Arc<RwLock<resolve_pulgins::ListedStructs>>,
+    plugin_types: Arc<RwLock<resolve_plugins::ListedStructs>>,
     // executable, plugin arguments and their file stamps at the last listing,
     // so that Csound runs again only when one of them changes
     listed_with: Arc<RwLock<Option<ListingKey>>>,
-    listing_lock: Arc<tokio::sync::Mutex<()>>
+    listing_lock: Arc<tokio::sync::Mutex<()>>,
+    // the installed Cabbage (None: not installed) and the files it was found with
+    cabbage: Arc<RwLock<Option<resolve_cabbage::CabbageInstall>>>,
+    cabbage_found_with: Arc<RwLock<Option<CabbageKey>>>
+}
+
+#[derive(Clone, PartialEq)]
+struct CabbageKey {
+    binary_dir: Option<PathBuf>,
+    stamps: Vec<(PathBuf, Option<std::time::SystemTime>)>
+}
+
+impl CabbageKey {
+    fn new(binary_dir: Option<&Path>) -> Self {
+        Self { binary_dir: binary_dir.map(Path::to_path_buf), stamps: resolve_cabbage::cabbage_stamps(binary_dir) }
+    }
 }
 
 #[derive(Clone, PartialEq)]
 struct ListingKey {
     executable: String,
     plugin_args: Vec<String>,
-    stamps: resolve_pulgins::ListingStamps
+    stamps: resolve_plugins::ListingStamps
 }
 
 impl ListingKey {
@@ -160,28 +191,32 @@ impl ListingKey {
         Self {
             executable: executable.to_string(),
             plugin_args: plugin_args.to_vec(),
-            stamps: resolve_pulgins::listing_stamps(executable, plugin_args)
+            stamps: resolve_plugins::listing_stamps(executable, plugin_args)
         }
     }
 }
 
 // How the user runs Csound: from `initializationOptions` and `workspace/didChangeConfiguration`,
-// both shaped as `{ "csound": { "executable": "csound", "playArgs": ["-odac", "--opcode-lib=..."] } }`.
+// both shaped as `{ "csound": { "executable": "csound", "playArgs": ["-odac", "--opcode-lib=..."] },
+// "cabbage": { "pathToCabbageBinary": "..." } }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsoundSettings {
     pub executable: String,
-    pub plugin_args: Vec<String>
+    pub plugin_args: Vec<String>,
+    // folder of a custom CabbageApp build (vscabbage `cabbage.pathToCabbageBinary`)
+    pub cabbage_binary_dir: Option<PathBuf>
 }
 
 impl Default for CsoundSettings {
     fn default() -> Self {
-        Self { executable: "csound".to_string(), plugin_args: Vec::new() }
+        Self { executable: "csound".to_string(), plugin_args: Vec::new(), cabbage_binary_dir: None }
     }
 }
 
 impl CsoundSettings {
     pub fn from_json(value: Option<&Value>) -> Self {
         let mut settings = Self::default();
+        settings.cabbage_binary_dir = resolve_cabbage::binary_dir_from_json(value);
         let Some(csound) = value.and_then(|v| v.get("csound")) else { return settings };
 
         if let Some(executable) = csound.get("executable").and_then(Value::as_str).map(str::trim).filter(|e| !e.is_empty()) {
@@ -189,7 +224,7 @@ impl CsoundSettings {
         }
         if let Some(args) = csound.get("playArgs").and_then(Value::as_array) {
             let args: Vec<String> = args.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            settings.plugin_args = resolve_pulgins::plugin_args_from_cli(&args);
+            settings.plugin_args = resolve_plugins::plugin_args_from_cli(&args);
         }
         settings
     }
@@ -205,12 +240,15 @@ impl Backend {
             json_reference_completion_list: Arc::new(RwLock::new(assets::CsoundJsonData::default())),
             manual_temp_path: Arc::new(RwLock::new(PathBuf::new())),
             plugins_opcodes: Arc::new(RwLock::new(HashMap::new())),
+            scoregens: Arc::new(RwLock::new(HashMap::new())),
             queries: Arc::new(RwLock::new(queries)),
             resources_ready: Arc::new(AtomicBool::new(false)),
             settings: Arc::new(RwLock::new(CsoundSettings::default())),
             plugin_types: Arc::new(RwLock::new(HashMap::new())),
             listed_with: Arc::new(RwLock::new(None)),
-            listing_lock: Arc::new(tokio::sync::Mutex::new(()))
+            listing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            cabbage: Arc::new(RwLock::new(None)),
+            cabbage_found_with: Arc::new(RwLock::new(None))
         }
     }
 }
@@ -220,6 +258,7 @@ impl Backend {
     // requests are never blocked by the downloads.
     async fn load_resources(&self) {
         let mut opcodes = HashMap::new();
+        let mut scoregens = HashMap::new();
         let mut manual_path = PathBuf::new();
         let mut cs_references = assets::CsoundJsonData::default();
         let mut plugins_opcodes = HashMap::new();
@@ -228,7 +267,7 @@ impl Backend {
         global_temp.push(GLOBAL_TEMP_DIR);
 
         // Manual
-        if let Err(e) = assets::load_manual_resources(&mut global_temp, &mut opcodes, &mut manual_path).await {
+        if let Err(e) = assets::load_manual_resources(&mut global_temp, &mut opcodes, &mut scoregens, &mut manual_path).await {
             self.client.log_message(
                 MessageType::WARNING,
                 format!("[WARNING] Csound manual unavailable: {}", e)
@@ -243,19 +282,19 @@ impl Backend {
         }
 
         // Plugins
-        match resolve_pulgins::find_installed_plugins().await {
+        match resolve_plugins::find_installed_plugins().await {
             Ok(plugs) => {
-                let p_installed = plugs.iter().cloned().collect::<Vec<String>>().join(", ");
+                let p_installed = plugs.iter().map(|(ln, _)| ln).cloned().collect::<Vec<String>>().join(", ");
                 self.client.log_message(MessageType::INFO, format!("[INFO] Installed plugins: {}", p_installed)).await;
                 if !plugs.is_empty() {
-                    if let Err(e) = resolve_pulgins::load_plugins_resources(&mut global_temp, &plugs, &mut plugins_opcodes).await {
+                    if let Err(e) = resolve_plugins::load_plugins_resources(&mut global_temp, &plugs, &mut plugins_opcodes).await {
                         self.client.log_message(MessageType::WARNING, format!("[WARNING] Impossible to load plugins: {}", e)).await;
                     } else {
                         let keys = &plugins_opcodes.keys().cloned().collect::<Vec<String>>().join(", ");
                         self.client.log_message(MessageType::INFO, format!("[INFO] Loaded plugins: {}", keys)).await;
 
                         // add plugins in cs_references for completion
-                        if let Err(e) = resolve_pulgins::add_plugins_to_cs_references(&plugins_opcodes, &mut cs_references).await {
+                        if let Err(e) = resolve_plugins::add_plugins_to_cs_references(&plugins_opcodes, &mut cs_references).await {
                             self.client.log_message(MessageType::WARNING, format!("[WARNING] Plugins opcodes: {}", e)).await;
                         }
                     };
@@ -274,10 +313,10 @@ impl Backend {
                 *self.plugin_types.write().await = listing.structs;
                 *self.listed_with.write().await = Some(ListingKey::new(&settings.executable, &settings.plugin_args));
 
-                match resolve_pulgins::load_csound_plugins_repo_resources(&global_temp, &listed, &mut plugins_opcodes).await {
+                match resolve_plugins::load_csound_plugins_repo_resources(&global_temp, &listed, &mut plugins_opcodes).await {
                     Ok(added) => {
                         self.client.log_message(MessageType::INFO, format!("[INFO] Opcodes from csound/plugins: {}", added)).await;
-                        if let Err(e) = resolve_pulgins::add_plugins_to_cs_references(&plugins_opcodes, &mut cs_references).await {
+                        if let Err(e) = resolve_plugins::add_plugins_to_cs_references(&plugins_opcodes, &mut cs_references).await {
                             self.client.log_message(MessageType::WARNING, format!("[WARNING] Plugins opcodes: {}", e)).await;
                         }
                     },
@@ -287,26 +326,34 @@ impl Backend {
                 }
 
                 // last, so that manual and plugin entries keep their documentation
-                resolve_pulgins::add_listed_opcodes_to_cs_references(&listed, resolve_pulgins::INSTALLED_CSOUND, &mut cs_references);
+                resolve_plugins::add_listed_opcodes_to_cs_references(&listed, resolve_plugins::INSTALLED_CSOUND, &mut cs_references);
             },
             None => {
                 // opcodes without a manual page (printfi, eventi, ...) must not look unknown:
                 // the last listing of the installed Csound, else the list bundled with the server
-                let (source, listed) = match resolve_pulgins::load_listing_cache(&listing_cache_dir()) {
+                let (source, listed) = match resolve_plugins::load_listing_cache(&listing_cache_dir()) {
                     Some(cached) => cached,
-                    None => resolve_pulgins::bundled_opcodes()
+                    None => resolve_plugins::bundled_opcodes()
                 };
                 self.client.log_message(MessageType::INFO,
                     format!("[INFO] Using the opcode list of {}: {} opcodes", source, listed.len())
                 ).await;
-                resolve_pulgins::add_listed_opcodes_to_cs_references(&listed, &source, &mut cs_references);
+                resolve_plugins::add_listed_opcodes_to_cs_references(&listed, &source, &mut cs_references);
             }
         };
+
+        // Cabbage, last: its manifest only adds the opcodes the manual does not document
+        let cabbage = self.find_cabbage(&settings).await;
+        if let Some(manifest) = cabbage.as_ref().and_then(|c| c.manifest.as_ref().map(|m| (c.label(), m))) {
+            resolve_plugins::add_listed_opcodes_to_cs_references(&manifest.1.opcodes, &manifest.0, &mut cs_references);
+        }
+        *self.cabbage.write().await = cabbage;
 
         *self.opcodes.write().await = opcodes;
         *self.manual_temp_path.write().await = manual_path;
         *self.json_reference_completion_list.write().await = cs_references;
         *self.plugins_opcodes.write().await = plugins_opcodes;
+        *self.scoregens.write().await = scoregens;
         self.resources_ready.store(true, Ordering::SeqCst);
     }
 
@@ -318,20 +365,20 @@ impl Backend {
     }
 
     // Lists opcodes and plugin types; a wrong plugin path makes Csound fail, so it then lists without them.
-    async fn list_csound(&self, settings: &CsoundSettings, plugin_args: &[String]) -> Option<resolve_pulgins::CsoundListing> {
-        let mut result = resolve_pulgins::list_csound(&settings.executable, plugin_args).await;
+    async fn list_csound(&self, settings: &CsoundSettings, plugin_args: &[String]) -> Option<resolve_plugins::CsoundListing> {
+        let mut result = resolve_plugins::list_csound(&settings.executable, plugin_args).await;
         if let Err(ref e) = result {
             if !plugin_args.is_empty() {
                 self.client.log_message(MessageType::WARNING,
                     format!("[WARNING] Csound could not load the plugins in {:?} ({}): listing without them", plugin_args, e)
                 ).await;
-                result = resolve_pulgins::list_csound(&settings.executable, &[]).await;
+                result = resolve_plugins::list_csound(&settings.executable, &[]).await;
             }
         }
 
         match result {
             Ok(listing) => {
-                if let Err(e) = resolve_pulgins::save_listing_cache(&listing_cache_dir(), &listing.opcodes) {
+                if let Err(e) = resolve_plugins::save_listing_cache(&listing_cache_dir(), &listing.opcodes) {
                     self.client.log_message(MessageType::WARNING, format!("[WARNING] Opcode list not cached: {}", e)).await;
                 }
                 self.client.log_message(MessageType::INFO, format!(
@@ -376,7 +423,7 @@ impl Backend {
 
         {
             let mut references = self.json_reference_completion_list.write().await;
-            resolve_pulgins::add_listed_opcodes_to_cs_references(&listing.opcodes, resolve_pulgins::INSTALLED_CSOUND, &mut references);
+            resolve_plugins::add_listed_opcodes_to_cs_references(&listing.opcodes, resolve_plugins::INSTALLED_CSOUND, &mut references);
         }
         *self.plugin_types.write().await = listing.structs;
         self.analyze_open_documents().await;
@@ -384,7 +431,61 @@ impl Backend {
 
     fn spawn_listing_refresh(&self) {
         let backend = self.clone();
-        tokio::spawn(async move { backend.refresh_csound_listing().await; });
+        tokio::spawn(async move {
+            backend.refresh_cabbage().await;
+            backend.refresh_csound_listing().await;
+        });
+    }
+
+    // Looks for CabbageApp and its opcodes.json (rorywalsh/cabbage#181) and logs what it found.
+    async fn find_cabbage(&self, settings: &CsoundSettings) -> Option<resolve_cabbage::CabbageInstall> {
+        let binary_dir = settings.cabbage_binary_dir.clone();
+        *self.cabbage_found_with.write().await = Some(CabbageKey::new(binary_dir.as_deref()));
+
+        let found = tokio::task::spawn_blocking(move || resolve_cabbage::find_cabbage(binary_dir.as_deref())).await;
+        match found {
+            Ok(Ok(install)) => {
+                let what = match &install.manifest {
+                    Some(m) => format!("{} opcodes, {} types", m.opcodes.len(), m.structs.len()),
+                    None => format!("no {}, opcodes from the manual", resolve_cabbage::CABBAGE_MANIFEST)
+                };
+                let what = match install.build_info() {
+                    Some(info) => format!("{}; {}", what, info),
+                    None => what
+                };
+                self.client.log_message(MessageType::INFO,
+                    format!("[INFO] {} in {} ({})", install.label(), install.binaries_dir.display(), what)
+                ).await;
+                Some(install)
+            },
+            Ok(Err(e)) => {
+                self.client.log_message(MessageType::INFO, format!("[INFO] Cabbage not installed: {}", e)).await;
+                None
+            },
+            Err(e) => {
+                self.client.log_message(MessageType::WARNING, format!("[WARNING] Cabbage lookup failed: {}", e)).await;
+                None
+            }
+        }
+    }
+
+    // Cabbage installed, updated or removed while the server runs, or a new custom binary folder.
+    async fn refresh_cabbage(&self) {
+        if !self.resources_ready.load(Ordering::SeqCst) { return; }
+
+        let settings = self.settings.read().await.clone();
+        let key = CabbageKey::new(settings.cabbage_binary_dir.as_deref());
+        if self.cabbage_found_with.read().await.as_ref() == Some(&key) { return; }
+
+        let cabbage = self.find_cabbage(&settings).await;
+        if let Some(c) = cabbage.as_ref() {
+            if let Some(m) = c.manifest.as_ref() {
+                let mut references = self.json_reference_completion_list.write().await;
+                resolve_plugins::add_listed_opcodes_to_cs_references(&m.opcodes, &c.label(), &mut references);
+            }
+        }
+        *self.cabbage.write().await = cabbage;
+        self.analyze_open_documents().await;
     }
 
     // Re-analyses a document after it has been (re)parsed and publishes its diagnostics.
@@ -394,6 +495,7 @@ impl Backend {
         let plugins = self.plugins_opcodes.read().await;
         let jr = self.json_reference_completion_list.read().await;
         let plugin_types = self.plugin_types.read().await;
+        let cabbage = self.cabbage.read().await;
 
         // without the manual every opcode and flag would look unknown
         let resources_ready = self.resources_ready.load(Ordering::SeqCst);
@@ -402,11 +504,11 @@ impl Backend {
         let mut cached_diag: HashSet<(u32, u32, u32, u32, String)> = HashSet::new();
         if let Some(doc) = d.get_mut(&uri) {
             let text = doc.text.to_string();
-            let nodes_to_diagnostics = parser::iterate_tree_with_types(&doc.tree, &text, &uri, &jr.known_types(&plugin_types));
+            let nodes_to_diagnostics = parser::iterate_tree_with_types(&doc.tree, &text, &uri, &known_types(&jr, &plugin_types, cabbage.as_ref()));
             doc.cached_typed_vars = nodes_to_diagnostics.typed_vars;
             doc.user_definitions = nodes_to_diagnostics.user_definitions;
             let doc_dir = uri.to_file_path().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-            doc.plugin_args = resolve_pulgins::plugin_args_from_options(&nodes_to_diagnostics.plugin_flags, doc_dir.as_deref());
+            doc.plugin_args = resolve_plugins::plugin_args_from_options(&nodes_to_diagnostics.plugin_flags, doc_dir.as_deref());
 
             for (flag, flag_node) in nodes_to_diagnostics.flags.iter().filter(|_| resources_ready) {
                 if let Some(ref flags) = jr.oflag_data {
@@ -603,6 +705,21 @@ impl Backend {
 
                     let is_in_completion = jr.opcodes_data.as_ref().map(|op| op.contains_key(&node_type)).unwrap_or(false);
 
+                    // Cabbage opcodes run only inside CabbageApp, and only those it registers
+                    let is_udo = nodes_to_diagnostics.udo.contains(&node_type) || is_included_udo;
+                    if resolve_cabbage::is_cabbage_opcode(&node_type) && !is_udo {
+                        let problem = match cabbage.as_ref() {
+                            None => Some((DiagnosticSeverity::WARNING, format!("<{}> runs only in Cabbage, which is not installed", node_type))),
+                            Some(c) if !c.has_opcode(&node_type) => Some((DiagnosticSeverity::ERROR, format!("Unknown opcode: <{}> is not available in {}", node_type, c.label()))),
+                            Some(_) => None
+                        };
+                        if let Some((severity, message)) = problem {
+                            let diag = utils::diagnostic_helper(&node, severity, message, None);
+                            if !parser::is_diagnostic_cached(&diag, &mut cached_diag) { diagnostics.push(diag); }
+                        }
+                        continue;
+                    }
+
                     if {
                         !nodes_to_diagnostics.udo.contains(&node_type) &&
                         !nodes_to_diagnostics.udt.contains(&node_type) &&
@@ -626,6 +743,22 @@ impl Backend {
                 }
             }
 
+            // opcodes of installed plugins that the <CsMeta> block of the .csd does not declare
+            let mut undeclared: HashMap<String, bool> = HashMap::new();
+            for node in nodes_to_diagnostics.opcodes.iter().filter(|_| resources_ready) {
+                let Some(opcode) = parser::get_node_name(*node, &text).map(|n| n.split(':').next().unwrap_or("").to_string()) else { continue };
+                if nodes_to_diagnostics.udo.contains(&opcode) { continue; }
+                let Some(plugin) = plugins.get(&opcode) else { continue };
+
+                let name = code_action::plugin_name_from_lib(&plugin.libname);
+                let is_undeclared = *undeclared.entry(name.clone())
+                    .or_insert_with(|| code_action::declare_plugin(&text, &doc.tree, &name, &name).is_some());
+                if is_undeclared {
+                    let diag = utils::diagnostic_helper(node, DiagnosticSeverity::INFORMATION, code_action::undeclared_plugin_message(&name), None);
+                    if !parser::is_diagnostic_cached(&diag, &mut cached_diag) { diagnostics.push(diag); }
+                }
+            }
+
             // For the time being, it is not possible to trace back to a new type.
             // for node in nodes_to_diagnostics.types {
             //     let type_identifier = parser::get_node_name(node, &text).unwrap_or_default();
@@ -639,6 +772,18 @@ impl Backend {
             //         if !parser::is_diagnostic_cached(&diag, &mut cached_diag) { diagnostics.push(diag); }
             //     }
             // }
+
+            for err in nodes_to_diagnostics.csmeta_errors.iter() {
+                let diag = Diagnostic {
+                    range: parser::get_byte_span_range(&text, &err.span),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    source: Some("csound-lsp".into()),
+                    message: err.message.clone(),
+                    ..Default::default()
+                };
+
+                if !parser::is_diagnostic_cached(&diag, &mut cached_diag) { diagnostics.push(diag); }
+            }
 
             for node in nodes_to_diagnostics.generic_errors.iter() {
                 let node_name = parser::get_node_name(node.node, &text).unwrap_or_default();
@@ -748,6 +893,10 @@ impl LanguageServer for Backend {
                 code_lens_provider: Some(CodeLensOptions {
                     resolve_provider: Some(false)
                 }),
+                code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
+                    code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+                    ..Default::default()
+                })),
                 document_on_type_formatting_provider: Some(DocumentOnTypeFormattingOptions {
                     first_trigger_character: "}".to_string(),
                     more_trigger_character: Some(vec![
@@ -837,6 +986,7 @@ impl LanguageServer for Backend {
                 let node_type = parser::get_node_name(node, &doc.text.to_string()).unwrap_or("".to_string()); // opcode key
                 let opcodes = self.opcodes.read().await;
                 let plugins = self.plugins_opcodes.read().await;
+                let scoregens = self.scoregens.read().await;
 
                 #[cfg(debug_assertions)]
                 {
@@ -851,6 +1001,7 @@ impl LanguageServer for Backend {
                     )).await;
                 }
 
+                // dbg!(node_kind);
                 match node_kind {
                     "opcode_name" => {
                         if let Some(ud) = doc.user_definitions.user_defined_opcodes.get(&node_type.to_string()) {
@@ -873,7 +1024,16 @@ impl LanguageServer for Backend {
                         }
 
                         if let Some(reference) = opcodes.get(&node_type) {
-                            return Ok(Some(utils::hover_helper(reference.clone())))
+                            return Ok(Some(utils::hover_helper(utils::op_with_manual_link(&node_type, reference))));
+                        }
+
+                        let cabbage = self.cabbage.read().await;
+                        let cabbage_signatures = cabbage.as_ref()
+                            .and_then(|c| c.manifest.as_ref().and_then(|m| m.opcodes.get(&node_type)).map(|s| (c.label(), s)));
+                        if let Some((label, signatures)) = cabbage_signatures {
+                            let description = resolve_plugins::listed_opcode_description(&label, signatures);
+                            let md = format!("## Cabbage Opcode\n```\n{}\n```", description);
+                            return Ok(Some(utils::hover_helper(md)));
                         } else {
                             self.client.log_message(MessageType::WARNING,
                                 format!("Manual not found for opcode <{}>", node_type)
@@ -906,12 +1066,19 @@ impl LanguageServer for Backend {
 
                                 let splitted_name = node_type.split_once(":").map(|(p, _)| p).unwrap_or(&node_type);
                                 if let Some(reference) = opcodes.get(splitted_name) {
-                                    return Ok(Some(utils::hover_helper(reference.clone())))
+                                    return Ok(Some(utils::hover_helper(utils::op_with_manual_link(splitted_name, reference))));
                                 }
                             }
 
                         }
                     },
+                    "number" | "string" | "-" => {
+                        if let Some(gen_key) = utils::get_gen_key(node, &doc.text.to_string()) {
+                            if let Some(gen_doc) = scoregens.get(&gen_key) {
+                                return Ok(Some(utils::hover_helper(utils::sg_with_manual_link(&gen_key, &gen_doc))));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -926,6 +1093,7 @@ impl LanguageServer for Backend {
         let dc = self.document_state.read().await;
         let Some(doc) = dc.get(uri) else { return Ok(None) };
         let jr = self.json_reference_completion_list.read().await;
+        let plugins = self.plugins_opcodes.read().await;
         let text = doc.text.to_string();
 
         let sources = completion::CompletionSources {
@@ -936,7 +1104,8 @@ impl LanguageServer for Backend {
             user_definitions: &doc.user_definitions,
             typed_vars: &doc.cached_typed_vars,
             included_udo_files: &doc.cached_included_udo_files,
-            references: &jr
+            references: &jr,
+            plugins: &plugins
         };
 
         Ok(completion::complete(&sources, &pos, params.context.as_ref()).map(CompletionResponse::Array))
@@ -1030,6 +1199,44 @@ impl LanguageServer for Backend {
             }
             _ => { return Ok(None) }
         }
+    }
+
+    // On an opcode of an installed plugin: declare the plugin in the <CsMeta> block of the .csd.
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let uri = params.text_document.uri;
+        let dc = self.document_state.read().await;
+        let Some(doc) = dc.get(&uri) else { return Ok(None) };
+        let text = doc.text.to_string();
+
+        let point = utils::lsp_position_to_point(&doc.text, &params.range.start);
+        let Some(node) = parser::find_node_at_point(&doc.tree, point) else { return Ok(None) };
+        let Some(opcode) = code_action::opcode_at(node, &text) else { return Ok(None) };
+
+        // a UDO with the name of a plugin opcode replaces it
+        if doc.user_definitions.user_defined_opcodes.contains_key(&opcode) { return Ok(None); }
+
+        let plugins = self.plugins_opcodes.read().await;
+        let Some(plugin) = plugins.get(&opcode) else { return Ok(None) };
+        let name = code_action::plugin_name_from_lib(&plugin.libname);
+
+        let Some(edit) = code_action::declare_plugin_edit(&text, &doc.text, &doc.tree, &name) else { return Ok(None) };
+
+        // the diagnostic it fixes, so that the editor offers it from the diagnostic too
+        let message = code_action::undeclared_plugin_message(&name);
+        let fixed: Vec<Diagnostic> = params.context.diagnostics.iter().filter(|d| d.message == message).cloned().collect();
+
+        let action = CodeAction {
+            title: format!("Declare plugin \"{}\" in <CsMeta>", name),
+            kind: Some(CodeActionKind::QUICKFIX),
+            diagnostics: (!fixed.is_empty()).then_some(fixed),
+            edit: Some(WorkspaceEdit {
+                changes: Some(HashMap::from([(uri, vec![edit])])),
+                ..Default::default()
+            }),
+            is_preferred: Some(true),
+            ..Default::default()
+        };
+        Ok(Some(vec![CodeActionOrCommand::CodeAction(action)]))
     }
 
     async fn code_lens(&self, _: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {

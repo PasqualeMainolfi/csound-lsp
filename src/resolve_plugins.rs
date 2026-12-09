@@ -6,15 +6,12 @@ use crate::{
     utils::{ GitHubEntry, PVersion, PVersionAge, parse_plugins_git_url }
 };
 use std::{
-    collections::{ HashMap, HashSet },
-    path::{ Path, PathBuf },
-    time::{ Duration, SystemTime },
-    env,
-    process::{ self, Stdio }
+    collections::{ HashMap, HashSet }, env, path::{ Path, PathBuf }, process::{ self, Stdio }, time::{ Duration, SystemTime }
 };
 
 use serde::{Deserialize, Serialize};
 use regex::Regex;
+use once_cell::sync::Lazy;
 
 
 // read risset index to capture opcode docs
@@ -30,6 +27,17 @@ const PLUGIN_MANIFEST: &str = "risset.json";
 
 const LIST_OPCODES_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LISTED_SIGNATURES: usize = 8;
+
+// plugin metadata record (csound/csound#3739, Release_Notes/Csound7/Module_API.md "Record format"):
+// anywhere in the library file, `CSPLMETA`, format, 3 reserved bytes, u32 LE payload length,
+// payload = version NUL text NUL
+const CSPL_MAGIC: &[u8; 8] = b"CSPLMETA";
+const CSPL_FORMAT: u8 = 1;
+const CSPL_RESERVED: &[u8; 3] = &[0_u8, 0_u8, 0_u8];
+const CSPL_HEADER_SIZE: usize = 16;
+const CSPL_MAX_PAYLOAD: usize = 65536;
+const CSPL_MAX_VERSION: usize = 63;
+const CSPL_MAX_RECORDS: usize = 16;
 
 #[derive(Deserialize)]
 struct RissetIndex {
@@ -78,6 +86,41 @@ struct PluginSource<'a> {
     libname: &'a str
 }
 
+// the TOML text of a plugin metadata record; by convention `opcodes` lists what the plugin registers
+#[derive(Deserialize, Serialize, Debug, Default)]
+pub struct PluginMetaText {
+    #[serde(default)]
+    pub opcodes: Vec<String>
+}
+
+// what the library file says about itself
+#[derive(Debug, Clone, PartialEq)]
+pub enum PluginMeta {
+    NoMeta,       // no record: plugin built before #3739 or without the macro
+    Invalid,      // a record breaks the format
+    Ambiguous,    // copies differ (e.g. slices of a universal binary)
+    Unreadable,   // the file could not be read
+    Ok { version: String, text: String }
+}
+
+// a plugin library found in the plugin folder
+#[derive(Debug)]
+pub struct InstalledPlugin {
+    pub path: PathBuf,
+    pub meta: PluginMeta,
+    pub opcodes: Vec<String>
+}
+
+impl InstalledPlugin {
+    pub fn version(&self) -> Option<PVersion> {
+        match &self.meta {
+            PluginMeta::Ok { version, .. } => Some(PVersion::new(version)),
+            _ => None
+        }
+    }
+}
+
+// documentation of an opcode that a plugin provides
 #[derive(Debug)]
 pub struct CsoundPlugin {
     pub libname: String,
@@ -89,6 +132,134 @@ struct CsoundPluginOpcodes {
     #[serde(default)]
     version: String,
     opcodes: Vec<String>,
+}
+
+// version operators of a <CsMeta> plugin entry (csound/csound#3792)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VersionOp {
+    VEqual,
+    VLess,
+    VGreater,
+    VLessEqual,
+    VGreaterEqual
+}
+
+impl VersionOp {
+    pub fn get_version_operator(op: &str) -> Option<Self> {
+        match op {
+            "==" => Some(Self::VEqual),
+            "<"  => Some(Self::VLess),
+            ">"  => Some(Self::VGreater),
+            "<=" => Some(Self::VLessEqual),
+            ">=" => Some(Self::VGreaterEqual),
+            _    => None
+        }
+    }
+
+    // does `installed` satisfy `<op> reference`?
+    pub fn matches(&self, installed: &PVersion, reference: &PVersion) -> bool {
+        let age = installed.compare(reference);
+        match self {
+            Self::VEqual        => matches!(age, PVersionAge::Same),
+            Self::VLess         => matches!(age, PVersionAge::Oldest),
+            Self::VGreater      => matches!(age, PVersionAge::Newest),
+            Self::VLessEqual    => !matches!(age, PVersionAge::Newest),
+            Self::VGreaterEqual => !matches!(age, PVersionAge::Oldest)
+        }
+    }
+}
+
+// one entry of `plugins = [...]` in <CsMeta>, e.g. "klib>=0.1,<0.2"
+#[derive(Debug, Clone)]
+pub struct CsMetaPlugin {
+    pub name: String,
+    // all must hold; empty = any version
+    pub constraints: Vec<(VersionOp, PVersion)>,
+    // byte range of the entry (quotes included) in the document
+    pub span: std::ops::Range<usize>
+}
+
+impl CsMetaPlugin {
+    pub fn accepts(&self, installed: &PVersion) -> bool {
+        self.constraints.iter().all(|(op, reference)| op.matches(installed, reference))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CsMetaError {
+    // byte range in the document
+    pub span: std::ops::Range<usize>,
+    pub message: String
+}
+
+// the TOML text of <CsMeta>
+#[derive(Deserialize, Debug, Default)]
+struct CsMetaText {
+    #[serde(default)]
+    plugins: Vec<toml::Spanned<String>>
+}
+
+static CSMETA_PLUGIN_NAME: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(.*?)\s*$").unwrap()
+});
+static CSMETA_CONSTRAINT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(==|>=|<=|>|<)\s*([0-9]+(?:\.[0-9]+){0,2})$").unwrap()
+});
+
+// "klib", "klib==1.2.0", "klib >= 0.1, < 0.2"
+pub fn parse_csmeta_plugin(spec: &str) -> Result<(String, Vec<(VersionOp, PVersion)>), String> {
+    let caps = CSMETA_PLUGIN_NAME.captures(spec)
+        .ok_or_else(|| format!("Invalid plugin name: <{}>", spec.trim()))?;
+    let name = caps[1].to_string();
+    let rest = &caps[2];
+
+    let mut constraints = Vec::new();
+    if rest.is_empty() {
+        return Ok((name, constraints));
+    }
+
+    for part in rest.split(',').map(str::trim) {
+        let c = CSMETA_CONSTRAINT.captures(part)
+            .ok_or_else(|| format!("Invalid version constraint for <{}>: <{}> (use == > >= < <=)", name, part))?;
+        let op = VersionOp::get_version_operator(&c[1]).expect("operator matched by regex");
+        constraints.push((op, PVersion::new(&c[2])));
+    }
+
+    Ok((name, constraints))
+}
+
+// `content` is the text between <CsMeta> and </CsMeta>, `offset` its start byte in the document
+pub fn parse_csmeta(content: &str, offset: usize) -> (Vec<CsMetaPlugin>, Vec<CsMetaError>) {
+    let mut plugins: Vec<CsMetaPlugin> = Vec::new();
+    let mut errors = Vec::new();
+
+    let meta = match toml::from_str::<CsMetaText>(content) {
+        Ok(meta) => meta,
+        Err(e) => {
+            let span = e.span().unwrap_or(0..content.len());
+            errors.push(CsMetaError {
+                span: (offset + span.start)..(offset + span.end),
+                message: format!("Invalid CsMeta TOML: {}", e.message())
+            });
+            return (plugins, errors);
+        }
+    };
+
+    for entry in meta.plugins {
+        let span = (offset + entry.span().start)..(offset + entry.span().end);
+        match parse_csmeta_plugin(entry.get_ref()) {
+            Ok((name, constraints)) => {
+                if plugins.iter().any(|p| p.name == name) {
+                    errors.push(CsMetaError { span, message: format!("Duplicate plugin: <{}>", name) });
+                } else {
+                    plugins.push(CsMetaPlugin { name, constraints, span });
+                }
+            },
+            Err(message) => errors.push(CsMetaError { span, message })
+        }
+    }
+
+    (plugins, errors)
 }
 
 enum OperativeSystem {
@@ -194,7 +365,7 @@ fn resolve_plugins_env_path_windows(cs_version: CsoundVersion) -> Option<PathBuf
     None
 }
 
-pub async fn find_installed_plugins() -> Result<HashSet<String>, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn find_installed_plugins() -> Result<HashMap<String, InstalledPlugin>, Box<dyn std::error::Error + Send + Sync>> {
     let env: EnvMode = check_csound_env().await?;
 
     let (path, ext) = match env.op_system {
@@ -235,7 +406,7 @@ pub async fn find_installed_plugins() -> Result<HashSet<String>, Box<dyn std::er
         return Err(format!("Plugins path does not exists: {}", path.display()).into());
     }
 
-    let mut plugins = HashSet::new();
+    let mut libs = Vec::new();
     for entry in std::fs::read_dir(&path)? {
 
         let entry = match entry {
@@ -245,18 +416,91 @@ pub async fn find_installed_plugins() -> Result<HashSet<String>, Box<dyn std::er
 
         let plug_path = entry.path();
         if plug_path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            let pname = plug_path.file_name().unwrap().to_string_lossy().to_string();
-            plugins.insert(pname);
+            libs.push(plug_path);
         }
     }
 
+    // every library is listed, with or without metadata; reading whole binaries stays off the async runtime
+    let plugins = tokio::task::spawn_blocking(move || {
+        libs.into_iter()
+            .filter_map(|p| {
+                let libname = p.file_name()?.to_string_lossy().to_string();
+                Some((libname, read_installed_plugin(p)))
+            })
+            .collect::<HashMap<String, InstalledPlugin>>()
+    }).await?;
+
     return Ok(plugins)
+}
+
+fn read_installed_plugin(path: PathBuf) -> InstalledPlugin {
+    let meta = match std::fs::read(&path) {
+        Ok(contents) => read_plugin_meta(&contents),
+        Err(_) => PluginMeta::Unreadable
+    };
+    let opcodes = match &meta {
+        PluginMeta::Ok { text, .. } => toml::from_str::<PluginMetaText>(text).map(|t| t.opcodes).unwrap_or_default(),
+        _ => Vec::new()
+    };
+    InstalledPlugin { path, meta, opcodes }
+}
+
+// the payload is valid when it is a printable version of 1..=63 bytes, a NUL, then a text
+// ending with its only NUL, without control bytes but tab, LF and CR
+fn valid_plugin_payload(payload: &[u8]) -> Option<(String, String)> {
+    let nul = payload.iter().position(|&b| b == 0)?;
+    let (version, rest) = (&payload[..nul], &payload[nul + 1..]);
+    if version.is_empty() || version.len() > CSPL_MAX_VERSION || !version.iter().all(|b| (0x20..=0x7e).contains(b)) {
+        return None;
+    }
+
+    let (&last, text) = rest.split_last()?;
+    if last != 0 { return None; }
+    if text.iter().any(|&b| b == 0 || b == 0x7f || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))) {
+        return None;
+    }
+
+    Some((String::from_utf8_lossy(version).into_owned(), std::str::from_utf8(text).ok()?.to_string()))
+}
+
+// find every record in the library file: copies with the same payload count once
+pub fn read_plugin_meta(contents: &[u8]) -> PluginMeta {
+    let mut found: Option<&[u8]> = None;
+    let mut records = 0;
+    let mut from = 0;
+
+    while let Some(pos) = contents.get(from..).and_then(|c| c.windows(CSPL_MAGIC.len()).position(|w| w == CSPL_MAGIC)) {
+        let start = from + pos;
+        from = start + 1;
+        records += 1;
+        if records > CSPL_MAX_RECORDS { return PluginMeta::Invalid; }
+
+        let Some(header) = contents.get(start..start + CSPL_HEADER_SIZE) else { return PluginMeta::Invalid };
+        if header[8] != CSPL_FORMAT || header[9..12] != *CSPL_RESERVED { return PluginMeta::Invalid; }
+
+        let length = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
+        if length == 0 || length > CSPL_MAX_PAYLOAD { return PluginMeta::Invalid; }
+
+        let payload_start = start + CSPL_HEADER_SIZE;
+        let Some(payload) = contents.get(payload_start..payload_start + length) else { return PluginMeta::Invalid };
+        if valid_plugin_payload(payload).is_none() { return PluginMeta::Invalid; }
+
+        match found {
+            Some(previous) if previous != payload => return PluginMeta::Ambiguous,
+            _ => found = Some(payload)
+        }
+    }
+
+    match found.and_then(valid_plugin_payload) {
+        Some((version, text)) => PluginMeta::Ok { version, text },
+        None => PluginMeta::NoMeta
+    }
 }
 
 
 pub async fn load_plugins_resources(
     global_temp: &mut Path,
-    installed_plugins: &HashSet<String>,
+    installed_plugins: &HashMap<String, InstalledPlugin>,
     plugin_opcodes: &mut HashMap<String, CsoundPlugin>
 ) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
 
@@ -284,7 +528,7 @@ pub async fn load_plugins_resources(
     for (plugin_name, pvalue) in &pjson.plugins {
         let libplugin = installed_plugins
             .iter()
-            .map(|lib| {
+            .map(|(lib, _)| {
                 let pname = lib
                     .strip_suffix(".dylib")
                     .or_else(|| lib.strip_suffix(".so"))
@@ -729,7 +973,7 @@ pub fn listing_stamps(executable: &str, plugin_args: &[String]) -> ListingStamps
 
 pub const INSTALLED_CSOUND: &str = "the installed Csound";
 
-fn listed_opcode_description(source: &str, signatures: &[(String, String)]) -> String {
+pub fn listed_opcode_description(source: &str, signatures: &[(String, String)]) -> String {
     let mut description = format!("Opcode listed by {} (outputs, inputs):", source);
     for (outputs, inputs) in signatures.iter().take(MAX_LISTED_SIGNATURES) {
         description.push_str(&format!("\n{} {}", outputs, inputs));
@@ -794,9 +1038,83 @@ pub fn load_listing_cache(dir: &Path) -> Option<(String, ListedOpcodes)> {
     (!list.opcodes.is_empty()).then(|| (format!("{} (last listing)", list.generated_with), list.opcodes))
 }
 
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a metadata record as CSOUND_PLUGIN_METADATA writes it
+    fn plugin_record(version: &str, text: &str) -> Vec<u8> {
+        let mut payload = version.as_bytes().to_vec();
+        payload.push(0);
+        payload.extend_from_slice(text.as_bytes());
+        payload.push(0);
+
+        let mut record = CSPL_MAGIC.to_vec();
+        record.push(CSPL_FORMAT);
+        record.extend_from_slice(CSPL_RESERVED);
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        record.extend_from_slice(&payload);
+        record
+    }
+
+    // the record sits somewhere inside the library, after the object-format header
+    fn library_with(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut lib = b"\xcf\xfa\xed\xfe fake mach-o header and code".to_vec();
+        for r in records {
+            lib.extend_from_slice(r);
+            lib.extend_from_slice(b"more code");
+        }
+        lib
+    }
+
+    #[test]
+    fn plugin_meta_is_found_inside_the_library() {
+        let lib = library_with(&[plugin_record("1.4.2", "opcodes = ['myop', 'myfilter']\n")]);
+        let PluginMeta::Ok { version, text } = read_plugin_meta(&lib) else { panic!("record not found") };
+        assert_eq!(version, "1.4.2");
+        let parsed: PluginMetaText = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.opcodes, vec!["myop", "myfilter"]);
+    }
+
+    #[test]
+    fn plugin_without_record_has_no_meta() {
+        assert_eq!(read_plugin_meta(&library_with(&[])), PluginMeta::NoMeta);
+        assert_eq!(read_plugin_meta(b""), PluginMeta::NoMeta);
+    }
+
+    #[test]
+    fn plugin_meta_copies() {
+        let same = plugin_record("1.0.0", "");
+        assert!(matches!(read_plugin_meta(&library_with(&[same.clone(), same])), PluginMeta::Ok { .. }));
+
+        let other = plugin_record("1.0.1", "");
+        assert_eq!(read_plugin_meta(&library_with(&[plugin_record("1.0.0", ""), other])), PluginMeta::Ambiguous);
+
+        let many = vec![plugin_record("1.0.0", ""); CSPL_MAX_RECORDS + 1];
+        assert_eq!(read_plugin_meta(&library_with(&many)), PluginMeta::Invalid);
+    }
+
+    #[test]
+    fn invalid_plugin_records() {
+        // empty version, control byte in the version, NUL inside the text
+        for record in [plugin_record("", ""), plugin_record("1.0\u{1}", ""), plugin_record("1.0", "a\0b")] {
+            assert_eq!(read_plugin_meta(&library_with(&[record])), PluginMeta::Invalid);
+        }
+
+        // wrong format byte
+        let mut record = plugin_record("1.0", "");
+        record[8] = 2;
+        assert_eq!(read_plugin_meta(&library_with(&[record])), PluginMeta::Invalid);
+
+        // length past the end of the file, and a marker cut by the end of the file: no panic
+        let mut record = plugin_record("1.0", "");
+        record[12..16].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(read_plugin_meta(&record), PluginMeta::Invalid);
+        assert_eq!(read_plugin_meta(b"codeCSPLMETA\x01"), PluginMeta::Invalid);
+    }
 
     const LISTING: &str = "\
 B           B           k
@@ -998,5 +1316,64 @@ struct broken
 
         assert_eq!(cached, listed);
         assert_eq!(source, format!("{} (last listing)", INSTALLED_CSOUND));
+    }
+
+    #[test]
+    fn csmeta_plugin_specs() {
+        let (name, c) = parse_csmeta_plugin("else").unwrap();
+        assert_eq!(name, "else");
+        assert!(c.is_empty());
+
+        let (name, c) = parse_csmeta_plugin("klib>=0.1,<0.2").unwrap();
+        assert_eq!(name, "klib");
+        assert_eq!(c, vec![(VersionOp::VGreaterEqual, PVersion::new("0.1")), (VersionOp::VLess, PVersion::new("0.2"))]);
+
+        let (name, c) = parse_csmeta_plugin(" my-plug.x == 1.2.3 ").unwrap();
+        assert_eq!(name, "my-plug.x");
+        assert_eq!(c, vec![(VersionOp::VEqual, PVersion::new("1.2.3"))]);
+
+        for bad in ["", "klib!=1.0", "klib~=1.0", "klib===1.0", "klib>=", "klib>=0.1,", "klib 1.0", "-klib", "klib>=1.0.0.1"] {
+            assert!(parse_csmeta_plugin(bad).is_err(), "<{}> should be rejected", bad);
+        }
+    }
+
+    #[test]
+    fn csmeta_version_constraints() {
+        let (name, constraints) = parse_csmeta_plugin("klib>=0.1,<0.2").unwrap();
+        let p = CsMetaPlugin { name, constraints, span: 0..0 };
+        assert!(p.accepts(&PVersion::new("0.1.0")));
+        assert!(p.accepts(&PVersion::new("0.1.9")));
+        assert!(!p.accepts(&PVersion::new("0.2.0")));
+        assert!(!p.accepts(&PVersion::new("0.0.9")));
+
+        let (name, constraints) = parse_csmeta_plugin("else").unwrap();
+        assert!(CsMetaPlugin { name, constraints, span: 0..0 }.accepts(&PVersion::new("9.9.9")));
+
+        assert!(VersionOp::VLessEqual.matches(&PVersion::new("1.0"), &PVersion::new("1.0.0")));
+        assert!(!VersionOp::VGreater.matches(&PVersion::new("1.0"), &PVersion::new("1.0")));
+    }
+
+    #[test]
+    fn csmeta_block_parsing() {
+        let content = "\nplugins = [\"klib>=0.1,<0.2\", \"else\", \"bad!=1\", \"else\"]\n";
+        let offset = 100;
+        let (plugins, errors) = parse_csmeta(content, offset);
+
+        assert_eq!(plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["klib", "else"]);
+        let klib = &plugins[0];
+        assert_eq!(&content[klib.span.start - offset..klib.span.end - offset], "\"klib>=0.1,<0.2\"");
+
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].message.contains("<bad>: <!=1>"));
+        assert_eq!(&content[errors[0].span.start - offset..errors[0].span.end - offset], "\"bad!=1\"");
+        assert!(errors[1].message.contains("Duplicate plugin"));
+
+        let (plugins, errors) = parse_csmeta("plugins = [\"klib\"", 0);
+        assert!(plugins.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.starts_with("Invalid CsMeta TOML"));
+
+        let (plugins, errors) = parse_csmeta("\n  \n", 0);
+        assert!(plugins.is_empty() && errors.is_empty());
     }
 }

@@ -1,6 +1,7 @@
 use crate::assets::CsoundJsonData;
 use crate::parser::{ self, Scope, TreeType, UserDefinedVariable, UserDefinitions, VarDataShape, VarDataType, VariableData };
 use crate::resolve_udos::UdoFile;
+use crate::{ code_action, resolve_plugins::CsoundPlugin };
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -24,7 +25,7 @@ use tower_lsp::lsp_types::{
 use tree_sitter::Tree;
 
 static SECTION_TAG: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"<(/?)(CsOptions|CsInstruments|CsScore|CsoundSynthesi[sz]er|CabbageARA|Cabbage|CsFileB|CsFile|CsMidifileB|CsSampleB|CsLicen[cs]e|CsShortLicen[cs]e|html|CsTest)([^>]*)>").unwrap()
+    Regex::new(r"<(/?)(CsOptions|CsInstruments|CsScore|CsoundSynthesi[sz]er|CabbageARA|Cabbage|CsFileB|CsFile|CsMidifileB|CsSampleB|CsLicen[cs]e|CsShortLicen[cs]e|html|CsTest|CsMeta)([^>]*)>").unwrap()
 });
 static BLOCK_BOUNDARY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^[ \t]*(instr|opcode|endin|endop)\b[ \t]*([^\s,;(]*)").unwrap());
 static DEFINITION_LINE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\s*(instr|opcode)\b").unwrap());
@@ -62,7 +63,9 @@ pub struct CompletionSources<'a> {
     pub user_definitions: &'a UserDefinitions,
     pub typed_vars: &'a HashMap<String, String>,
     pub included_udo_files: &'a HashMap<String, UdoFile>,
-    pub references: &'a CsoundJsonData
+    pub references: &'a CsoundJsonData,
+    // opcode -> installed plugin: choosing one of its opcodes also declares the plugin in <CsMeta>
+    pub plugins: &'a HashMap<String, CsoundPlugin>
 }
 
 pub struct CursorContext<'a> {
@@ -312,6 +315,9 @@ fn udo_items(src: &CompletionSources, prefix: &str, items: &mut Vec<CompletionIt
 
 fn opcode_items(src: &CompletionSources, prefix: &str, items: &mut Vec<CompletionItem>, seen: &mut HashSet<String>) {
     let Some(opcodes) = src.references.opcodes_data.as_ref() else { return };
+    // plugin name -> edit that declares it (None: declared, or not a .csd), computed once per plugin
+    let mut declarations: HashMap<String, Option<TextEdit>> = HashMap::new();
+    let mut rope = None;
 
     for (name, data) in opcodes {
         let is_valid_name = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
@@ -320,14 +326,27 @@ fn opcode_items(src: &CompletionSources, prefix: &str, items: &mut Vec<Completio
         }
         let body = data.get_string_from_body();
         let is_snippet = SNIPPET_PLACEHOLDER.is_match(&body);
+
+        let mut documentation = data.description.clone();
+        let declaration = src.plugins.get(name).and_then(|plugin| {
+            let plugin_name = code_action::plugin_name_from_lib(&plugin.libname);
+            let edit = declarations.entry(plugin_name.clone()).or_insert_with(|| {
+                let rope = rope.get_or_insert_with(|| ropey::Rope::from_str(src.text));
+                code_action::declare_plugin_edit(src.text, rope, src.tree, &plugin_name)
+            }).clone()?;
+            documentation.push_str(&format!("\n\nAlso declares plugin \"{}\" in <CsMeta>.", plugin_name));
+            Some(edit)
+        });
+
         items.push(CompletionItem {
             label: name.clone(),
             kind: Some(if is_snippet { CompletionItemKind::SNIPPET } else { CompletionItemKind::FUNCTION }),
             detail: Some(data.prefix.clone()),
-            documentation: Some(Documentation::String(data.description.clone())),
+            documentation: Some(Documentation::String(documentation)),
             insert_text: Some(body),
             insert_text_format: Some(if is_snippet { InsertTextFormat::SNIPPET } else { InsertTextFormat::PLAIN_TEXT }),
             sort_text: Some(format!("2{}", name)),
+            additional_text_edits: declaration.map(|edit| vec![edit]),
             ..Default::default()
         });
     }
@@ -669,6 +688,37 @@ mod tests {
         labels_with_types(file_name, marked, kind, &HashMap::new())
     }
 
+    fn plugin_completion(file_name: &str, marked: &str) -> CompletionItem {
+        let (d, pos) = doc(file_name, marked);
+        let included = HashMap::new();
+        let plugins = HashMap::from([(
+            "oscili".to_string(),
+            CsoundPlugin { libname: "libklib.dylib".to_string(), documentation: String::new() }
+        )]);
+        let src = CompletionSources {
+            text: &d.text, tree: &d.tree, uri: &d.uri, doc_type: &d.doc_type,
+            user_definitions: &d.definitions, typed_vars: &d.typed_vars,
+            included_udo_files: &included, references: &d.references, plugins: &plugins
+        };
+        complete(&src, &pos, None).unwrap().into_iter().find(|i| i.label == "oscili").unwrap()
+    }
+
+    #[test]
+    fn plugin_opcode_completion_declares_the_plugin() {
+        let item = plugin_completion("a.csd", "<CsoundSynthesizer>\n<CsInstruments>\ninstr 1\n  a1 osc|\nendin\n</CsInstruments>\n</CsoundSynthesizer>\n");
+        let edits = item.additional_text_edits.expect("the plugin is declared");
+        assert_eq!(edits[0].new_text, "\n<CsMeta>\nplugins = [\"klib\"]\n</CsMeta>");
+        assert_eq!((edits[0].range.start.line, edits[0].range.start.character), (0, 19));
+        let Some(Documentation::String(doc)) = item.documentation else { panic!() };
+        assert!(doc.ends_with("Also declares plugin \"klib\" in <CsMeta>."));
+
+        let declared = plugin_completion("a.csd", "<CsoundSynthesizer>\n<CsMeta>\nplugins = [\"klib\"]\n</CsMeta>\n<CsInstruments>\ninstr 1\n  a1 osc|\nendin\n</CsInstruments>\n</CsoundSynthesizer>\n");
+        assert!(declared.additional_text_edits.is_none(), "already declared");
+
+        let orc = plugin_completion("a.orc", "instr 1\n  a1 osc|\nendin\n");
+        assert!(orc.additional_text_edits.is_none(), "an .orc has no <CsMeta>");
+    }
+
     fn labels_with_types(file_name: &str, marked: &str, kind: CompletionTriggerKind, plugin_types: &HashMap<String, UserDefinedType>) -> Option<Vec<String>> {
         let (d, pos) = doc_with_types(file_name, marked, plugin_types);
         let included = HashMap::new();
@@ -680,7 +730,8 @@ mod tests {
             user_definitions: &d.definitions,
             typed_vars: &d.typed_vars,
             included_udo_files: &included,
-            references: &d.references
+            references: &d.references,
+            plugins: &HashMap::new()
         };
         let context = CompletionContext { trigger_kind: kind, trigger_character: None };
         complete(&src, &pos, Some(&context)).map(|items| {
@@ -758,7 +809,7 @@ mod tests {
     }
 
     fn plugin_types() -> HashMap<String, UserDefinedType> {
-        let udt = crate::resolve_pulgins::parse_struct_line("struct CabbageNumTrig val:k, trig:k").unwrap();
+        let udt = crate::resolve_plugins::parse_struct_line("struct CabbageNumTrig val:k, trig:k").unwrap();
         HashMap::from([(udt.udt_name.clone(), udt)])
     }
 
@@ -809,7 +860,7 @@ mod tests {
         let src = CompletionSources {
             text: &d.text, tree: &d.tree, uri: &d.uri, doc_type: &d.doc_type,
             user_definitions: &d.definitions, typed_vars: &d.typed_vars,
-            included_udo_files: &included, references: &d.references
+            included_udo_files: &included, references: &d.references, plugins: &HashMap::new()
         };
         let items = complete(&src, &pos, None).unwrap();
         let edits: Vec<(String, u32)> = items.iter().map(|i| match &i.text_edit {
@@ -841,7 +892,8 @@ mod tests {
             user_definitions: &d.definitions,
             typed_vars: &d.typed_vars,
             included_udo_files: &included,
-            references: &d.references
+            references: &d.references,
+            plugins: &HashMap::new()
         };
         let items = complete(&src, &pos, None).unwrap();
         let Some(CompletionTextEdit::Edit(edit)) = &items[0].text_edit else { panic!("no text edit") };

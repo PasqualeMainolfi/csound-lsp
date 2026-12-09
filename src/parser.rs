@@ -1,5 +1,6 @@
 #![allow(unused)]
 
+use crate::resolve_plugins::{ self, CsMetaError, CsMetaPlugin };
 use crate::utils::{ self, CLOSE_BLOCKS, OMACROS, OPEN_BLOCKS, OPENER, SEMANTIC_TOKENS };
 use crate::resolve_udos::UdoFile;
 use crate::assets;
@@ -180,7 +181,10 @@ pub struct NodeCollects<'a> {
     pub included_udo_files: HashMap<String, UdoFile>,
     pub flags: HashMap<String, Node<'a>>,
     // (flag, value) of the <CsOptions> flags that load plugins, e.g. ("--opcode-lib", "a.dylib,b.dylib")
-    pub plugin_flags: Vec<(String, String)>
+    pub plugin_flags: Vec<(String, String)>,
+    // plugins required by <CsMeta> and its syntax errors
+    pub csmeta_plugins: Vec<CsMetaPlugin>,
+    pub csmeta_errors: Vec<CsMetaError>
 }
 
 impl<'a> NodeCollects<'a> {
@@ -197,7 +201,9 @@ impl<'a> NodeCollects<'a> {
             user_definitions,
             included_udo_files: HashMap::new(),
             flags: HashMap::new(),
-            plugin_flags: Vec::new()
+            plugin_flags: Vec::new(),
+            csmeta_plugins: Vec::new(),
+            csmeta_errors: Vec::new()
         }
     }
 }
@@ -928,11 +934,7 @@ fn valid_modern_udo_signature_type<'a>(type_identifier: &String, type_node: Node
     }
 }
 
-pub fn iterate_tree<'a>(
-    tree: &'a Tree,
-    text: &String,
-    uri: &Url
-) -> NodeCollects<'a> {
+pub fn iterate_tree<'a>(tree: &'a Tree, text: &String, uri: &Url) -> NodeCollects<'a> {
     iterate_tree_with_types(tree, text, uri, &HashMap::new())
 }
 
@@ -1010,7 +1012,7 @@ pub fn iterate_tree_with_types<'a>(
 
                 if !should_skip {
                     if let Some(name) = get_node_name(node, text) {
-                        if !vec!["CsScore", "CsoundSynthesizer", "CsoundSynthesiser", "CsOptions", "CsInstruments", "CsTest"].contains(&name.as_str()) {
+                        if !vec!["CsScore", "CsoundSynthesizer", "CsoundSynthesiser", "CsOptions", "CsInstruments", "CsTest", "CsMeta"].contains(&name.as_str()) {
                             let name = name.split("[").next().unwrap();
                             nodes_to_diagnostics.user_definitions.add_udv(node, &name.to_string(), text);
                         }
@@ -1313,7 +1315,19 @@ pub fn iterate_tree_with_types<'a>(
                         error_type: GErrors::CabbageBlockError
                     });
                 }
-            }
+            },
+            "csmeta_block" => {
+                // the content is split into several raw_script nodes (at every `<`): take the text between the tags
+                let start_tag = node.child_by_field_name("csmeta_start_tag");
+                let end_tag = node.child_by_field_name("csmeta_end_tag");
+                if let (Some(st), Some(et)) = (start_tag, end_tag) {
+                    if let Some(content) = text.get(st.end_byte()..et.start_byte()) {
+                        let (plugins, errors) = resolve_plugins::parse_csmeta(content, st.end_byte());
+                        nodes_to_diagnostics.csmeta_plugins.extend(plugins);
+                        nodes_to_diagnostics.csmeta_errors.extend(errors);
+                    }
+                }
+            },
             // check ERROR node
             "ERROR" => {
                 if let Some(node_name) = get_node_name(node, &text) {
@@ -1414,6 +1428,18 @@ pub fn get_node_range(node: &Node, expand_line: Option<&String>) -> Range {
     }
 }
 
+// LSP range of a byte span, columns in bytes as in get_node_range
+pub fn get_byte_span_range(text: &str, span: &std::ops::Range<usize>) -> Range {
+    let position = |byte: usize| {
+        let byte = byte.min(text.len());
+        let before = &text.as_bytes()[..byte];
+        let line = before.iter().filter(|b| **b == b'\n').count();
+        let line_start = before.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        Position { line: line as u32, character: (byte - line_start) as u32 }
+    };
+    Range { start: position(span.start), end: position(span.end) }
+}
+
 pub fn find_node_at_point<'a>(tree: &'a Tree, point: Point) -> Option<Node<'a>> {
     tree.root_node().descendant_for_point_range(point, point)
 }
@@ -1485,8 +1511,16 @@ fn get_access_type(node: Node, text: &String, udt: &HashMap<String, UserDefinedT
 
         if {
             p_kind == "xin_statement" || p_kind == "modern_udo_inputs"   ||
-            p_kind == "for_loop"      || p_kind == "macro_define"
+            p_kind == "macro_define"
         } { return AccessVariableType::Write; }
+
+        // only the iterators (before `in`) are written; the iterable and the body are reads
+        if p_kind == "for_loop" {
+            let mut cursor = parent.walk();
+            let kw_in = parent.children(&mut cursor).find(|c| c.kind() == "kw_in");
+            let before_in = kw_in.map_or(false, |k| current_node.end_byte() <= k.start_byte());
+            return if before_in { AccessVariableType::Write } else { AccessVariableType::Read };
+        }
 
         if current_node.kind() == "identifier" && p_kind == "argument_list" {
             match parent.parent() {
@@ -2062,6 +2096,38 @@ mod tests {
             "legacy-typed writePointer output should keep the existing unused-definition behavior"
         );
     }
+
+    #[test]
+    fn for_loop_iterable_is_a_read() {
+        let text = "instr 1\n    range:i[] = [1, 2, 3]\n    for i in range do\n        print i\n    od\nendin\n".to_string();
+        let parsed = parse_doc(&text, None);
+        let nodes = iterate_tree(&parsed.tree, &text, &Url::parse("file:///test.orc").unwrap());
+
+        assert!(
+            !nodes.user_definitions.unused_vars.iter().any(|var| var.var_name == "range"),
+            "the array iterated by a for loop is read, not unused"
+        );
+        assert!(
+            !nodes.user_definitions.unused_vars.iter().any(|var| var.var_name == "i"),
+            "the loop iterator read in the body is not unused"
+        );
+    }
+
+    #[test]
+    fn csmeta_block_is_read_between_tags() {
+        let text = "<CsoundSynthesizer>\n<CsMeta>\nplugins = [\"klib>=0.1,<0.2\", \"else\", \"x!=1\"]\n</CsMeta>\n<CsInstruments>\ninstr 1\nendin\n</CsInstruments>\n</CsoundSynthesizer>\n".to_string();
+        let parsed = parse_doc(&text, None);
+        let nodes = iterate_tree(&parsed.tree, &text, &Url::parse("file:///test.csd").unwrap());
+
+        assert_eq!(nodes.csmeta_plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["klib", "else"]);
+        assert_eq!(nodes.csmeta_plugins[0].constraints.len(), 2, "both constraints survive the `<` split of raw_script");
+
+        assert_eq!(nodes.csmeta_errors.len(), 1);
+        let range = get_byte_span_range(&text, &nodes.csmeta_errors[0].span);
+        assert_eq!((range.start.line, range.start.character), (2, 37));
+        assert_eq!((range.end.line, range.end.character), (2, 43));
+    }
+
     fn decode_tokens(tokens: &[SemanticToken]) -> Vec<(u32, u32, u32, u32)> {
         let (mut line, mut start) = (0, 0);
         tokens.iter().map(|t| {

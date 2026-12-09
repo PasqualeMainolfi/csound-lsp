@@ -5,9 +5,7 @@ use once_cell::sync::Lazy;
 use regex::{ Regex, Captures };
 use serde::Deserialize;
 use std::{
-    path::{ Path, PathBuf},
-    collections::HashMap,
-    time::Duration
+    collections::HashMap, path::{ Path, PathBuf }, time::Duration
 };
 
 
@@ -16,6 +14,7 @@ pub const GITHUB_LATEST_API_MANUAL: &str = "https://api.github.com/repos/Pasqual
 pub const GITHUB_DOWNLOAD_BASE_MANUAL: &str = "https://github.com/PasqualeMainolfi/csound_manual/releases/download";
 pub const ASSET_NAME: &str = "csound_manual-html.zip";
 pub const OPCODES_MD_DIR: &str = "csound_resources/opcodes";
+pub const SCOREGENS_MD_DIR: &str = "csound_resources/scoregens";
 pub const EXAMPLES_DIR: &str = "csound_resources/examples";
 pub const OPCODES_QUERY: &str = "csound_resources/csound.json";
 pub const FLAGS_QUERY: &str = "csound_resources/flags.json";
@@ -29,6 +28,9 @@ fn load_opcodes(opcodes_folder: &Path, examples_folder: &Path) -> std::io::Resul
     let re_csound = Regex::new(r"```[ \t]*csound[^\n]*").unwrap();
     let re_n = Regex::new(r"[ \t]*(```\n)").unwrap();
     let re_bs = Regex::new(r"<br\s*/?>").unwrap();
+
+    // the manual folder the pages come from (opcodes, scoregens), to resolve their relative links
+    let section = opcodes_folder.file_name().and_then(|f| f.to_str()).unwrap_or("opcodes").to_string();
 
     for entry in std::fs::read_dir(&opcodes_folder)? {
         let entry = match entry {
@@ -46,6 +48,8 @@ fn load_opcodes(opcodes_folder: &Path, examples_folder: &Path) -> std::io::Resul
         };
 
         if let Some(content) = std::fs::read_to_string(&epath).ok() {
+            // before the examples are inlined, so their code is never rewritten
+            let content = absolute_manual_links(&content, &section, &ename);
             let content = expand_includes(&content, &examples_folder);
             let content = re_csound.replace_all(&content, "\n```csound\n").to_string();
             let content = re_n.replace_all(&content, "\n```\n").to_string();
@@ -55,6 +59,61 @@ fn load_opcodes(opcodes_folder: &Path, examples_folder: &Path) -> std::io::Resul
         }
     }
     Ok(map)
+}
+
+pub const MANUAL_BASE_URL: &str = "https://csound.com/manual";
+// the manual CI imports the Cabbage pages, but only cabbageaudio.com publishes them
+const CABBAGE_DOCS_URL: &str = "https://cabbageaudio.com/docs/opcodes";
+const CABBAGE_EXAMPLES_URL: &str = "https://cabbageaudio.com/examples";
+
+fn is_cabbage_page(name: &str) -> bool {
+    name.to_lowercase().starts_with("cabbage")
+}
+
+// online page of a manual opcode or score page (section: opcodes, scoregens)
+pub fn manual_page_url(section: &str, name: &str) -> String {
+    if section == "opcodes" && is_cabbage_page(name) {
+        format!("{}/{}/", CABBAGE_DOCS_URL, name.to_lowercase())
+    } else {
+        format!("{}/{}/{}/", MANUAL_BASE_URL, section, name)
+    }
+}
+
+// markdown link targets that are relative to the page: ../dir/x, x.md[#a], #a
+static RELATIVE_LINK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\]\((\.\./[^)\s]+|[A-Za-z0-9_.\-]+\.md(?:#[^)\s]*)?|#[^)\s]+)\)").unwrap()
+});
+
+// Hovers cannot follow the manual's relative links and images: point them to the online manual.
+// mkdocs serves docs/<dir>/<page>.md at <base>/<dir>/<page>/ and any other file at its own path.
+fn absolute_manual_links(content: &str, section: &str, page: &str) -> String {
+    RELATIVE_LINK.replace_all(content, |cap: &Captures| {
+        let target = &cap[1];
+        let (path, anchor) = match target.split_once('#') {
+            Some((p, a)) => (p, format!("#{}", a)),
+            None => (target, String::new())
+        };
+
+        let path = if path.is_empty() {
+            format!("{}/{}.md", section, page)
+        } else if let Some(p) = path.strip_prefix("../") {
+            p.to_string()
+        } else {
+            format!("{}/{}", section, path)
+        };
+
+        let url = match path.strip_suffix(".md") {
+            Some(p) => match p.split_once('/') {
+                Some((dir, name)) if !name.contains('/') => manual_page_url(dir, name),
+                _ => format!("{}/{}/", MANUAL_BASE_URL, p)
+            },
+            None => match path.strip_prefix("examples/") {
+                Some(file) if is_cabbage_page(page) => format!("{}/{}", CABBAGE_EXAMPLES_URL, file),
+                _ => format!("{}/{}", MANUAL_BASE_URL, path)
+            }
+        };
+        format!("]({}{})", url, anchor)
+    }).to_string()
 }
 
 static INCLUDE_EXAMPLE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"--8<--\s+"([^"]+)""#).unwrap());
@@ -75,7 +134,7 @@ fn expand_includes(content: &str, examples_folder: &Path) -> String {
 }
 
 pub async fn load_manual_resources(
-    global_temp: &mut Path, json_opcodes: &mut HashMap<String, String>, temp_manual_path: &mut PathBuf
+    global_temp: &mut Path, json_opcodes: &mut HashMap<String, String>, json_scoregens: &mut HashMap<String, String>, temp_manual_path: &mut PathBuf
 ) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
     let temp_dir = global_temp.join(TEMP_CSOUND_MANUAL_DIR);
 
@@ -132,15 +191,24 @@ pub async fn load_manual_resources(
     }
 
     let op_path = manual_dir_path.join(&OPCODES_MD_DIR);
-    let ex_path = manual_dir_path.join(&EXAMPLES_DIR);
+    let sg_path = manual_dir_path.join(&SCOREGENS_MD_DIR);
+    let ex_path_op = manual_dir_path.join(&EXAMPLES_DIR);
+    let ex_path_sg = ex_path_op.clone();
 
     if op_path.exists() {
         // ~1300 markdown files: read them off the async runtime
-        let loaded = tokio::task::spawn_blocking(move || load_opcodes(&op_path, &ex_path)).await;
+        let loaded = tokio::task::spawn_blocking(move || load_opcodes(&op_path, &ex_path_op)).await;
         if let Ok(Ok(opcodes)) = loaded {
             *json_opcodes = opcodes;
         }
         *temp_manual_path = manual_dir_path.clone();
+    }
+
+    if sg_path.exists() {
+        let loaded = tokio::task::spawn_blocking(move || load_opcodes(&sg_path, &ex_path_sg)).await;
+        if let Ok(Ok(opcodes)) = loaded {
+            *json_scoregens = opcodes;
+        }
     }
 
     Ok(())
@@ -343,5 +411,43 @@ mod tests {
         let Ok(json) = std::fs::read_to_string(path) else { return };
         let types = parse_manual_structs(&json).unwrap();
         assert!(types.contains_key("CabbageNumTrig") && types.contains_key("CabbageStrTrig"));
+    }
+
+    #[test]
+    fn manual_links_become_absolute() {
+        let md = "\
+[f statement](../scoregens/f.md) [GEN09](gen09.md) [cfg](../invoke/cs-options-alphabetically.md#-run-unit-tests) \
+[misc](../miscopcodes.md) [csd](../examples/gen10.csd) ![wave](../images/gen10_1.png) [here](#examples) \
+[web](https://csound.com/) kArr[i](0)";
+        let out = absolute_manual_links(md, "scoregens", "gen10");
+        for expected in [
+            "](https://csound.com/manual/scoregens/f/)",
+            "](https://csound.com/manual/scoregens/gen09/)",
+            "](https://csound.com/manual/invoke/cs-options-alphabetically/#-run-unit-tests)",
+            "](https://csound.com/manual/miscopcodes/)",
+            "](https://csound.com/manual/examples/gen10.csd)",
+            "](https://csound.com/manual/images/gen10_1.png)",
+            "](https://csound.com/manual/scoregens/gen10/#examples)",
+            "](https://csound.com/)",
+            "kArr[i](0)",
+        ] {
+            assert!(out.contains(expected), "missing {expected} in {out}");
+        }
+    }
+
+    #[test]
+    fn cabbage_manual_links_point_to_cabbageaudio() {
+        let md = "[get](cabbageGet.md) [json](../opcodes/cabbageJsonGet.md) [osc](../opcodes/oscili.md) [csd](../examples/GridSequencer.csd)";
+        let out = absolute_manual_links(md, "opcodes", "cabbageCreate");
+        for expected in [
+            "](https://cabbageaudio.com/docs/opcodes/cabbageget/)",
+            "](https://cabbageaudio.com/docs/opcodes/cabbagejsonget/)",
+            "](https://csound.com/manual/opcodes/oscili/)",
+            "](https://cabbageaudio.com/examples/GridSequencer.csd)",
+        ] {
+            assert!(out.contains(expected), "missing {expected} in {out}");
+        }
+        assert_eq!(manual_page_url("opcodes", "cabbageGetValue"), "https://cabbageaudio.com/docs/opcodes/cabbagegetvalue/");
+        assert_eq!(manual_page_url("scoregens", "gen10"), "https://csound.com/manual/scoregens/gen10/");
     }
 }
