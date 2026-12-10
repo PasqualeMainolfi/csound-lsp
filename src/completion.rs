@@ -140,7 +140,7 @@ pub fn region_at(text: &str, offset: usize, uri: &Url, doc_type: &TreeType) -> R
 
     match extension.as_deref() {
         Some("sco") => return Region::Score,
-        Some("orc") | Some("udo") | Some("inc") => return Region::Orchestra,
+        Some("orc") | Some("udo") | Some("inc") | Some("instr") => return Region::Orchestra,
         Some("csd") => { },
         _ => match doc_type {
             TreeType::Sco => return Region::Score,
@@ -716,7 +716,9 @@ mod tests {
         assert!(declared.additional_text_edits.is_none(), "already declared");
 
         let orc = plugin_completion("a.orc", "instr 1\n  a1 osc|\nendin\n");
-        assert!(orc.additional_text_edits.is_none(), "an .orc has no <CsMeta>");
+        let edits = orc.additional_text_edits.expect("the plugin is declared in the comment block");
+        assert_eq!(edits[0].new_text, "/*<CsMeta>\nplugins = [\"klib\"]\n*/\n");
+        assert_eq!((edits[0].range.start.line, edits[0].range.start.character), (0, 0));
     }
 
     fn labels_with_types(file_name: &str, marked: &str, kind: CompletionTriggerKind, plugin_types: &HashMap<String, UserDefinedType>) -> Option<Vec<String>> {

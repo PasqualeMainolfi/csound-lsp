@@ -164,7 +164,11 @@ pub struct Backend {
     listing_lock: Arc<tokio::sync::Mutex<()>>,
     // the installed Cabbage (None: not installed) and the files it was found with
     cabbage: Arc<RwLock<Option<resolve_cabbage::CabbageInstall>>>,
-    cabbage_found_with: Arc<RwLock<Option<CabbageKey>>>
+    cabbage_found_with: Arc<RwLock<Option<CabbageKey>>>,
+    // plugin folder of the user (None: the scan failed, so no "not installed" warning)
+    installed_plugins: Arc<RwLock<Option<HashMap<String, resolve_plugins::InstalledPlugin>>>>,
+    // plugin names in the other folders Csound searches (OPCODE*DIR*, the Csound installation)
+    csound_dir_plugins: Arc<RwLock<HashSet<String>>>
 }
 
 #[derive(Clone, PartialEq)]
@@ -248,7 +252,9 @@ impl Backend {
             listed_with: Arc::new(RwLock::new(None)),
             listing_lock: Arc::new(tokio::sync::Mutex::new(())),
             cabbage: Arc::new(RwLock::new(None)),
-            cabbage_found_with: Arc::new(RwLock::new(None))
+            cabbage_found_with: Arc::new(RwLock::new(None)),
+            installed_plugins: Arc::new(RwLock::new(None)),
+            csound_dir_plugins: Arc::new(RwLock::new(HashSet::new()))
         }
     }
 }
@@ -282,8 +288,11 @@ impl Backend {
         }
 
         // Plugins
+        let csound_dir_plugins = tokio::task::spawn_blocking(resolve_plugins::plugin_names_in_csound_dirs).await.unwrap_or_default();
+        *self.csound_dir_plugins.write().await = csound_dir_plugins;
         match resolve_plugins::find_installed_plugins().await {
             Ok(plugs) => {
+                *self.installed_plugins.write().await = Some(plugs.clone());
                 let p_installed = plugs.iter().map(|(ln, _)| ln).cloned().collect::<Vec<String>>().join(", ");
                 self.client.log_message(MessageType::INFO, format!("[INFO] Installed plugins: {}", p_installed)).await;
                 if !plugs.is_empty() {
@@ -292,7 +301,6 @@ impl Backend {
                     } else {
                         let keys = &plugins_opcodes.keys().cloned().collect::<Vec<String>>().join(", ");
                         self.client.log_message(MessageType::INFO, format!("[INFO] Loaded plugins: {}", keys)).await;
-
                         // add plugins in cs_references for completion
                         if let Err(e) = resolve_plugins::add_plugins_to_cs_references(&plugins_opcodes, &mut cs_references).await {
                             self.client.log_message(MessageType::WARNING, format!("[WARNING] Plugins opcodes: {}", e)).await;
@@ -490,6 +498,17 @@ impl Backend {
 
     // Re-analyses a document after it has been (re)parsed and publishes its diagnostics.
     async fn analyze_document(&self, uri: Url) {
+        // read before the document lock: other tasks take these locks first and then the documents one
+        let settings_plugin_args = self.settings.read().await.plugin_args.clone();
+        let installed_plugin_names: Option<HashSet<String>> = match self.installed_plugins.read().await.as_ref() {
+            Some(installed) => {
+                let mut names: HashSet<String> = installed.keys().map(|k| code_action::plugin_name_from_lib(k)).collect();
+                names.extend(self.csound_dir_plugins.read().await.iter().cloned());
+                Some(names)
+            },
+            None => None
+        };
+
         let mut d = self.document_state.write().await;
         let opcodes = self.opcodes.read().await;
         let plugins = self.plugins_opcodes.read().await;
@@ -772,6 +791,24 @@ impl Backend {
             //         if !parser::is_diagnostic_cached(&diag, &mut cached_diag) { diagnostics.push(diag); }
             //     }
             // }
+
+            // plugins declared in CsMeta that Csound cannot load
+            if let Some(mut available) = installed_plugin_names {
+                // plugins Csound loads (Risset index, csound/plugins checked against the listing)
+                available.extend(plugins.values().map(|p| code_action::plugin_name_from_lib(&p.libname)));
+                available.extend(resolve_plugins::plugin_names_from_args(&settings_plugin_args));
+                available.extend(resolve_plugins::plugin_names_from_args(&doc.plugin_args));
+                for p in resolve_plugins::not_installed(&nodes_to_diagnostics.csmeta_plugins, &available) {
+                    let diag = Diagnostic {
+                        range: parser::get_byte_span_range(&text, &p.span),
+                        severity: Some(DiagnosticSeverity::WARNING),
+                        source: Some("csound-lsp".into()),
+                        message: format!("Plugin \"{}\" is not installed", p.name),
+                        ..Default::default()
+                    };
+                    if !parser::is_diagnostic_cached(&diag, &mut cached_diag) { diagnostics.push(diag); }
+                }
+            }
 
             for err in nodes_to_diagnostics.csmeta_errors.iter() {
                 let diag = Diagnostic {

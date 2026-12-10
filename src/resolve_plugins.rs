@@ -104,7 +104,7 @@ pub enum PluginMeta {
 }
 
 // a plugin library found in the plugin folder
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InstalledPlugin {
     pub path: PathBuf,
     pub meta: PluginMeta,
@@ -795,6 +795,86 @@ pub async fn add_plugins_to_cs_references(plugins: &HashMap<String, CsoundPlugin
     Ok(())
 }
 
+// --- Plugins that Csound can load, to check the ones declared in CsMeta ---
+
+const PLUGIN_EXTENSIONS: [&str; 3] = ["dylib", "so", "dll"];
+
+// `.../libklib.dylib` -> `klib`; None for a file that is not a plugin library (README, viewer, ...)
+fn library_plugin_name(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    if !PLUGIN_EXTENSIONS.contains(&ext) { return None; }
+    path.file_name()?.to_str().map(crate::code_action::plugin_name_from_lib)
+}
+
+fn plugin_names_in_dir(dir: &Path) -> HashSet<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().filter_map(|e| library_plugin_name(&e.path())).collect())
+        .unwrap_or_default()
+}
+
+// the subfolders of `dir` whose name starts with `prefix`, joined with `tail`
+fn matching_subdirs(dir: &Path, prefix: &str, tail: &[&str]) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries.flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(prefix)))
+        .map(|e| tail.iter().fold(e.path(), |p, t| p.join(t)))
+        .collect()
+}
+
+// Where the Csound installers put the plugins shipped with Csound.
+fn system_plugin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // macOS: CsoundLib64.framework/Versions/<v>/Resources/Opcodes64, in /Library or ~/Library
+    let mut frameworks = vec![PathBuf::from("/Library/Frameworks")];
+    if let Some(home) = env::var_os("HOME") { frameworks.push(PathBuf::from(home).join("Library").join("Frameworks")); }
+    for f in frameworks {
+        dirs.extend(matching_subdirs(&f.join("CsoundLib64.framework").join("Versions"), "", &["Resources", "Opcodes64"]));
+    }
+    // Linux: <lib>/csound/plugins64-<v>
+    for lib in ["/usr/lib", "/usr/local/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"] {
+        dirs.extend(matching_subdirs(&Path::new(lib).join("csound"), "plugins64", &[]));
+    }
+    // Windows: Program Files\Csound<v>\plugins64
+    if let Some(pf) = env::var_os("ProgramFiles") {
+        dirs.extend(matching_subdirs(Path::new(&pf), "Csound", &["plugins64"]));
+    }
+    dirs
+}
+
+// Plugin names in the folders Csound searches besides the user one: the OPCODE*DIR* variables
+// (a list of folders, `:` or `;` separated) and the folders of the Csound installation.
+pub fn plugin_names_in_csound_dirs() -> HashSet<String> {
+    let mut dirs: Vec<PathBuf> = ["OPCODE6DIR", "OPCODE6DIR64", "OPCODE7DIR", "OPCODE7DIR64"].iter()
+        .filter_map(env::var_os)
+        .flat_map(|v| env::split_paths(&v).collect::<Vec<_>>())
+        .collect();
+    dirs.extend(system_plugin_dirs());
+    dirs.iter().flat_map(|d| plugin_names_in_dir(d)).collect()
+}
+
+// Plugin names loaded by `--opcode-lib=a,b` and `--opcode-dir=dir` arguments.
+pub fn plugin_names_from_args(args: &[String]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for arg in args {
+        let Some((flag, value)) = arg.trim().split_once('=') else { continue };
+        match flag {
+            // a library can be given without its extension: keep every file name
+            "--opcode-lib" => names.extend(value.split(',')
+                .filter_map(|lib| Path::new(lib.trim()).file_name()?.to_str().map(crate::code_action::plugin_name_from_lib))),
+            "--opcode-dir" => names.extend(plugin_names_in_dir(Path::new(value.trim()))),
+            _ => {}
+        }
+    }
+    names
+}
+
+// The CsMeta plugins missing from `available`. Names compare without case: file systems on macOS
+// and Windows ignore it.
+pub fn not_installed<'a>(declared: &'a [CsMetaPlugin], available: &HashSet<String>) -> Vec<&'a CsMetaPlugin> {
+    let available: HashSet<String> = available.iter().map(|n| n.to_lowercase()).collect();
+    declared.iter().filter(|p| !available.contains(&p.name.to_lowercase())).collect()
+}
+
 // opcode name -> (outputs, inputs), one entry per overload
 pub type ListedOpcodes = HashMap<String, Vec<(String, String)>>;
 
@@ -1044,6 +1124,38 @@ pub fn load_listing_cache(dir: &Path) -> Option<(String, ListedOpcodes)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn declared(names: &[&str]) -> Vec<CsMetaPlugin> {
+        names.iter().map(|n| CsMetaPlugin { name: n.to_string(), constraints: Vec::new(), span: 0..0 }).collect()
+    }
+
+    #[test]
+    fn declared_plugins_not_installed() {
+        let available: HashSet<String> = ["klib", "Else"].iter().map(|s| s.to_string()).collect();
+        let plugins = declared(&["klib", "else", "poly"]);
+        let missing: Vec<&str> = not_installed(&plugins, &available).iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(missing, vec!["poly"], "names compare without case");
+        assert!(not_installed(&plugins, &HashSet::new()).len() == 3);
+    }
+
+    #[test]
+    fn plugin_names_from_opcode_flags() {
+        let dir = env::temp_dir().join(format!("csound-lsp-test-opcode-dir-{}", process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["libpoly.dylib", "else.so", "README.md", "watch_viewer"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+
+        let args = vec![
+            "--opcode-lib=/opt/plugins/libklib.dylib, rel/libfoo".to_string(),
+            format!("--opcode-dir={}", dir.display()),
+            "-odac".to_string()
+        ];
+        let mut names: Vec<String> = plugin_names_from_args(&args).into_iter().collect();
+        names.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, vec!["else", "foo", "klib", "poly"], "only libraries from --opcode-dir");
+    }
 
     // a metadata record as CSOUND_PLUGIN_METADATA writes it
     fn plugin_record(version: &str, text: &str) -> Vec<u8> {

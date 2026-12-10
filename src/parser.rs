@@ -1328,6 +1328,18 @@ pub fn iterate_tree_with_types<'a>(
                     }
                 }
             },
+            "csmeta_block_comment" => {
+                // read only outside a .csd; a .csd with syntax errors can lose its csd_file node
+                if !text.contains("<CsoundSynthesizer") {
+                    if let Some(child) = node.child_by_field_name("content") {
+                        if let Some(content) = get_node_name(child, &text) {
+                            let (plugins, errors) = resolve_plugins::parse_csmeta(&content, child.start_byte());
+                            nodes_to_diagnostics.csmeta_plugins.extend(plugins);
+                            nodes_to_diagnostics.csmeta_errors.extend(errors);
+                        }
+                    }
+                }
+            },
             // check ERROR node
             "ERROR" => {
                 if let Some(node_name) = get_node_name(node, &text) {
@@ -1902,7 +1914,7 @@ pub fn get_doc_type(root_node: Node) -> TreeType {
         let n = cursor.node();
         match n.kind() {
             "csd_file" =>  return TreeType::Csd,
-            "cs_orchestra" | "cs_udo" => return TreeType::Orc,
+            "cs_orchestra" => return TreeType::Orc,
             "cs_score" => return TreeType::Sco,
             _ => { }
         }

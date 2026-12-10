@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "csound-lsp"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "lsp-server",
  "once_cell",
@@ -2017,8 +2017,8 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-csound"
-version = "1.6.7"
-source = "git+https://github.com/PasqualeMainolfi/tree-sitter-csound.git#8848107623c65dc48980d76fbfb615fc575ad776"
+version = "1.6.8"
+source = "git+https://github.com/PasqualeMainolfi/tree-sitter-csound.git#7267562d51fc8f5d0c8c2e0e2d4ac5188f17770c"
 dependencies = [
  "cc",
  "tree-sitter-language",

@@ -1,6 +1,6 @@
-// Quick fix "Declare plugin in <CsMeta>": on an opcode of an installed plugin that the <CsMeta> block
-// of the .csd does not list, adds the plugin to `plugins = [...]`, or writes the block.
-// Only a .csd has <CsMeta> (csound/csound#3792): .orc and .udo files get no action.
+// Quick fix "Declare plugin in <CsMeta>": on an opcode of an installed plugin that the file does not
+// declare, adds the plugin to `plugins = [...]`, or writes the block (csound/csound#3792):
+// <CsMeta> in a .csd, a `/*<CsMeta> ... */` comment at the top of .orc/.udo/.instr/.inc files.
 
 use crate::{ parser, utils };
 use ropey::Rope;
@@ -28,11 +28,19 @@ pub struct Insertion {
     pub text: String
 }
 
-fn csd_file(tree: &Tree) -> Option<Node<'_>> {
+fn meta_file<'a>(tree: &'a Tree, mode: &'a str) -> Option<Node<'a>> {
     let root = tree.root_node();
     let mut cursor = root.walk();
-    let csd = root.children(&mut cursor).find(|n| n.kind() == "csd_file");
+    let csd = root.children(&mut cursor).find(|n| n.kind() == mode);
     csd
+}
+
+fn csmeta_comment_block(tree: &Tree) -> Option<Node<'_>> {
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let childrens: Vec<Node> = root.children(&mut cursor).collect();
+    if childrens.iter().any(|n| n.kind() == "csd_file") { return None }
+    childrens.into_iter().find(|n| n.kind() == "csmeta_block_comment")
 }
 
 fn csmeta_block<'a>(csd: Node<'a>) -> Option<Node<'a>> {
@@ -43,11 +51,42 @@ fn csmeta_block<'a>(csd: Node<'a>) -> Option<Node<'a>> {
     block
 }
 
-// Where and what to write so that <CsMeta> lists `spec` (e.g. "klib").
-// None when the file is not a .csd, the plugin is already declared, or the block is not valid TOML
-// (its errors are reported by the diagnostics, an edit could make it worse).
-pub fn declare_plugin(text: &str, tree: &Tree, name: &str, spec: &str) -> Option<Insertion> {
-    let csd = csd_file(tree)?;
+fn declare_plugin_comment(text: &str, tree: &Tree, name: &str, spec: &str) -> Option<Insertion> {
+    // a .csd with syntax errors can lose its csd_file node: never write the comment block there
+    if text.contains("<CsoundSynthesizer") { return None }
+    let quoted = format!("\"{}\"", spec);
+
+    let Some(block) = csmeta_comment_block(tree) else {
+        return Some(Insertion { at: 0, text: format!("/*<CsMeta>\nplugins = [{}]\n*/\n", quoted) });
+    };
+
+    let (content_start, content) = match block.child_by_field_name("content") {
+        Some(c) => (c.start_byte(), text.get(c.byte_range())?),
+        None => {
+            let start_tag = block.child_by_field_name("csmeta_comment_start_tag")?;
+            return Some(Insertion { at: start_tag.end_byte(), text: format!("\nplugins = [{}]\n", quoted) });
+        }
+    };
+
+    let meta = toml::from_str::<CsMetaArray>(content).ok()?;
+    let Some(plugins) = meta.plugins else {
+        return Some(Insertion { at: content_start, text: format!("\nplugins = [{}]\n", quoted) });
+    };
+
+    let declared = plugins.get_ref().iter().any(|entry| {
+        crate::resolve_plugins::parse_csmeta_plugin(entry.get_ref()).map_or(false, |(n, _)| n == name)
+    });
+    if declared { return None; }
+
+    match plugins.get_ref().last() {
+        // after the last entry, so a trailing comma or a multiline array stay as they are
+        Some(last) => Some(Insertion { at: content_start + last.span().end, text: format!(", {}", quoted) }),
+        // `[]`: inside the brackets
+        None => Some(Insertion { at: content_start + plugins.span().start + 1, text: quoted })
+    }
+}
+
+fn declare_plugin_csd(text: &str, csd: Node<'_>, name: &str, spec: &str) -> Option<Insertion> {
     let quoted = format!("\"{}\"", spec);
 
     let Some(block) = csmeta_block(csd) else {
@@ -79,6 +118,16 @@ pub fn declare_plugin(text: &str, tree: &Tree, name: &str, spec: &str) -> Option
         Some(last) => Some(Insertion { at: content_start + last.span().end, text: format!(", {}", quoted) }),
         // `[]`: inside the brackets
         None => Some(Insertion { at: content_start + plugins.span().start + 1, text: quoted })
+    }
+}
+
+// Where and what to write so that the file declares `spec` (e.g. "klib").
+// None when the plugin is already declared or the block is not valid TOML
+// (its errors are reported by the diagnostics, an edit could make it worse).
+pub fn declare_plugin(text: &str, tree: &Tree, name: &str, spec: &str) -> Option<Insertion> {
+    match meta_file(tree, "csd_file") {
+        Some(csd) => declare_plugin_csd(text, csd, name, spec),
+        None => declare_plugin_comment(text, tree, name, spec)
     }
 }
 
@@ -156,7 +205,27 @@ mod tests {
 
         let broken = format!("<CsoundSynthesizer>\n<CsMeta>\nplugins = [\"else\"\n</CsMeta>\n{}", BODY);
         assert_eq!(apply(&broken, "klib"), None, "invalid TOML is left to the diagnostics");
+    }
 
-        assert_eq!(apply("instr 1\n  aout moogladder2 0, 1000, 0.5\nendin\n", "klib"), None, "an .orc has no <CsMeta>");
+    #[test]
+    fn comment_block_in_legacy_file() {
+        let orc = "instr 1\n  aout moogladder2 0, 1000, 0.5\nendin\n";
+        assert_eq!(apply(orc, "klib").unwrap(), format!("/*<CsMeta>\nplugins = [\"klib\"]\n*/\n{}", orc));
+
+        let block = format!("/*<CsMeta>\nplugins = [\"else\"]\n*/\n{}", orc);
+        assert!(apply(&block, "klib").unwrap().starts_with("/*<CsMeta>\nplugins = [\"else\", \"klib\"]\n*/"));
+
+        let empty = format!("/*<CsMeta>*/\n{}", orc);
+        assert!(apply(&empty, "klib").unwrap().starts_with("/*<CsMeta>\nplugins = [\"klib\"]\n*/"));
+
+        let without_key = format!("/*<CsMeta>\n*/\n{}", orc);
+        assert!(apply(&without_key, "klib").unwrap().starts_with("/*<CsMeta>\nplugins = [\"klib\"]\n\n*/"));
+
+        let declared = format!("/*<CsMeta>\nplugins = [\"klib\"]\n*/\n{}", orc);
+        assert_eq!(apply(&declared, "klib"), None, "already declared");
+
+        // missing endin: the tree has no csd_file node
+        let broken_csd = "<CsoundSynthesizer>\n<CsInstruments>\ninstr 1\n  a1 moogladder2 0, 1000, 0.5\n</CsInstruments>\n</CsoundSynthesizer>\n";
+        assert_eq!(apply(broken_csd, "klib"), None, "never a comment block in a .csd");
     }
 }
