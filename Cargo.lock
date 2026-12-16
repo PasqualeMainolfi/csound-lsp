@@ -2017,8 +2017,8 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-csound"
-version = "1.6.8"
-source = "git+https://github.com/PasqualeMainolfi/tree-sitter-csound.git#7267562d51fc8f5d0c8c2e0e2d4ac5188f17770c"
+version = "1.6.9"
+source = "git+https://github.com/PasqualeMainolfi/tree-sitter-csound.git#54d319fa779cbb6dd0eb6bbc6c41f8cdda6a32ed"
 dependencies = [
  "cc",
  "tree-sitter-language",
