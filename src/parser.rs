@@ -340,6 +340,9 @@ pub struct Udo {
     pub signature: String,
     pub inputs: Vec<UdoArg>,
     pub outputs: Vec<UdoArg>,
+    // inputs and outputs as written in the definition, for the signature help
+    pub inputs_text: String,
+    pub outputs_text: String,
     pub udo_type: UdoType,
     pub is_valid: bool
 }
@@ -792,6 +795,8 @@ impl UserDefinitions {
                 signature: opcode_format,
                 inputs: arg_inputs,
                 outputs: arg_outputs,
+                inputs_text: formats[0].clone(),
+                outputs_text: formats[1].clone(),
                 udo_type: udo_type,
                 is_valid: true
             };

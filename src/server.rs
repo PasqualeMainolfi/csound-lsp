@@ -1,6 +1,6 @@
 use crate::parser::{ UdoType, VarDataType };
 use crate::{
-    assets, code_action, completion, parser, resolve_cabbage, resolve_plugins, resolve_udos, utils
+    assets, code_action, completion, parser, resolve_cabbage, resolve_plugins, resolve_udos, signature_help, utils
 };
 
 use ropey::Rope;
@@ -158,6 +158,10 @@ pub struct Backend {
     settings: Arc<RwLock<CsoundSettings>>,
     // types registered by the plugins, from `csound --list-structs`
     plugin_types: Arc<RwLock<resolve_plugins::ListedStructs>>,
+    // input and output types of every opcode Csound lists (or the cached / bundled list), for the signature help
+    listed_opcodes: Arc<RwLock<resolve_plugins::ListedOpcodes>>,
+    // opcode -> signatures written in the manual and plugin pages
+    page_signatures: Arc<RwLock<HashMap<String, Vec<signature_help::Sig>>>>,
     // executable, plugin arguments and their file stamps at the last listing,
     // so that Csound runs again only when one of them changes
     listed_with: Arc<RwLock<Option<ListingKey>>>,
@@ -249,6 +253,8 @@ impl Backend {
             resources_ready: Arc::new(AtomicBool::new(false)),
             settings: Arc::new(RwLock::new(CsoundSettings::default())),
             plugin_types: Arc::new(RwLock::new(HashMap::new())),
+            listed_opcodes: Arc::new(RwLock::new(HashMap::new())),
+            page_signatures: Arc::new(RwLock::new(HashMap::new())),
             listed_with: Arc::new(RwLock::new(None)),
             listing_lock: Arc::new(tokio::sync::Mutex::new(())),
             cabbage: Arc::new(RwLock::new(None)),
@@ -335,6 +341,7 @@ impl Backend {
 
                 // last, so that manual and plugin entries keep their documentation
                 resolve_plugins::add_listed_opcodes_to_cs_references(&listed, resolve_plugins::INSTALLED_CSOUND, &mut cs_references);
+                *self.listed_opcodes.write().await = listed;
             },
             None => {
                 // opcodes without a manual page (printfi, eventi, ...) must not look unknown:
@@ -347,6 +354,7 @@ impl Backend {
                     format!("[INFO] Using the opcode list of {}: {} opcodes", source, listed.len())
                 ).await;
                 resolve_plugins::add_listed_opcodes_to_cs_references(&listed, &source, &mut cs_references);
+                *self.listed_opcodes.write().await = listed;
             }
         };
 
@@ -356,6 +364,10 @@ impl Backend {
             resolve_plugins::add_listed_opcodes_to_cs_references(&manifest.1.opcodes, &manifest.0, &mut cs_references);
         }
         *self.cabbage.write().await = cabbage;
+
+        // manual pages first: a plugin page never replaces them
+        let pages = opcodes.iter().chain(plugins_opcodes.iter().map(|(name, plugin)| (name, &plugin.documentation)));
+        *self.page_signatures.write().await = signature_help::signature_index(pages.map(|(n, p)| (n.as_str(), p.as_str())));
 
         *self.opcodes.write().await = opcodes;
         *self.manual_temp_path.write().await = manual_path;
@@ -433,6 +445,7 @@ impl Backend {
             let mut references = self.json_reference_completion_list.write().await;
             resolve_plugins::add_listed_opcodes_to_cs_references(&listing.opcodes, resolve_plugins::INSTALLED_CSOUND, &mut references);
         }
+        *self.listed_opcodes.write().await = listing.opcodes;
         *self.plugin_types.write().await = listing.structs;
         self.analyze_open_documents().await;
     }
@@ -912,6 +925,12 @@ impl LanguageServer for Backend {
                     all_commit_characters: None,
                     ..Default::default()
                 }),
+                signature_help_provider: Some(SignatureHelpOptions {
+                    // space: the classic form `aout oscili kamp, kcps` has no parentheses
+                    trigger_characters: Some(vec!["(".to_string(), ",".to_string(), " ".to_string()]),
+                    retrigger_characters: Some(vec![",".to_string()]),
+                    work_done_progress_options: Default::default()
+                }),
                 semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
                     SemanticTokensOptions {
                         legend: parser::get_token_lengend(),
@@ -1146,6 +1165,54 @@ impl LanguageServer for Backend {
         };
 
         Ok(completion::complete(&sources, &pos, params.context.as_ref()).map(CompletionResponse::Array))
+    }
+
+    async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+        let uri = &params.text_document_position_params.text_document.uri;
+        let pos = params.text_document_position_params.position;
+
+        let dc = self.document_state.read().await;
+        let Some(doc) = dc.get(uri) else { return Ok(None) };
+        let text = doc.text.to_string();
+        let Some(ctx) = completion::cursor_context(&text, &pos) else { return Ok(None) };
+        if completion::region_at(&text, ctx.offset, uri, &doc.doc_type) != completion::Region::Orchestra
+            || completion::in_block_comment(&doc.tree, ctx.offset) {
+            return Ok(None);
+        }
+
+        let jr = self.json_reference_completion_list.read().await;
+        let listed = self.listed_opcodes.read().await;
+        let udo_of = |name: &str| doc.user_definitions.user_defined_opcodes.get(name)
+            .or_else(|| doc.cached_included_udo_files.values().find_map(|f| f.user_defined_opcodes.get(name)));
+        let pages = self.page_signatures.read().await;
+        let is_opcode = |name: &str| udo_of(name).is_some()
+            || jr.opcodes_data.as_ref().is_some_and(|o| o.contains_key(name))
+            || listed.contains_key(name)
+            || pages.contains_key(name);
+        let Some(call) = signature_help::call_at(signature_help::window_before(&text, ctx.offset), &is_opcode) else {
+            return Ok(None)
+        };
+        let name = call.name.as_str();
+
+        if let Some(udo) = udo_of(name) {
+            return Ok(signature_help::help(&call, &[signature_help::udo_signature(name, udo)], None));
+        }
+
+        // the manual or plugin page, else the types Csound or Cabbage list
+        let reference = jr.opcodes_data.as_ref().and_then(|o| o.get(name));
+        let description = reference.map(|r| r.description.as_str());
+        if let Some(sigs) = pages.get(name) {
+            return Ok(signature_help::help(&call, sigs, description));
+        }
+
+        let cabbage = self.cabbage.read().await;
+        let cabbage_listed = cabbage.as_ref().and_then(|c| c.manifest.as_ref()).and_then(|m| m.opcodes.get(name));
+        if let Some(types) = listed.get(name).or(cabbage_listed) {
+            return Ok(signature_help::help(&call, &signature_help::typed_signatures(name, types), None));
+        }
+
+        let from_prefix = reference.and_then(|r| signature_help::parse_syntax_line(name, &r.prefix));
+        Ok(from_prefix.and_then(|sig| signature_help::help(&call, &[sig], description)))
     }
 
     async fn semantic_tokens_full(&self, params: SemanticTokensParams) -> Result<Option<SemanticTokensResult>> {

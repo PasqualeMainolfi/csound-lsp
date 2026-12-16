@@ -1,7 +1,7 @@
 use crate::assets::CsoundJsonData;
 use crate::parser::{ self, Scope, TreeType, UserDefinedVariable, UserDefinitions, VarDataShape, VarDataType, VariableData };
 use crate::resolve_udos::UdoFile;
-use crate::{ code_action, resolve_plugins::CsoundPlugin };
+use crate::{ code_action, resolve_plugins::CsoundPlugin, signature_help };
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -10,6 +10,7 @@ use std::{
     path::Path
 };
 use tower_lsp::lsp_types::{
+    Command,
     CompletionContext,
     CompletionItem,
     CompletionItemKind,
@@ -46,6 +47,9 @@ const BASE_TYPES: [&str; 12] = [
 const KEYWORDS: [&str; 12] = [
     "then", "ithen", "kthen", "fi", "do", "od", "case", "default", "endsw", "void", "true", "false"
 ];
+
+// words followed by an expression, where an opcode is only called with parentheses
+const EXPRESSION_KEYWORDS: [&str; 7] = ["if", "elseif", "while", "until", "return", "switch", "case"];
 
 #[derive(Debug, PartialEq)]
 pub enum Region {
@@ -187,7 +191,7 @@ fn in_comment_or_string(line_before: &str) -> bool {
     in_string
 }
 
-fn in_block_comment(tree: &Tree, offset: usize) -> bool {
+pub fn in_block_comment(tree: &Tree, offset: usize) -> bool {
     if offset == 0 {
         return false;
     }
@@ -286,7 +290,65 @@ fn variable_items(src: &CompletionSources, scope: &Scope, ctx: &CursorContext, i
     }
 }
 
-fn udo_items(src: &CompletionSources, prefix: &str, items: &mut Vec<CompletionItem>, seen: &mut HashSet<String>) {
+fn is_udo(src: &CompletionSources, name: &str) -> bool {
+    src.user_definitions.user_defined_opcodes.contains_key(name)
+        || src.included_udo_files.values().any(|f| f.user_defined_opcodes.contains_key(name))
+}
+
+// unclosed `(` and `[` of a line, outside strings
+fn open_brackets(line: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_string => { chars.next(); },
+            '"' => in_string = !in_string,
+            '(' | '[' if !in_string => depth += 1,
+            ')' | ']' if !in_string => depth -= 1,
+            _ => { }
+        }
+    }
+    depth > 0
+}
+
+// Where an opcode is completed as a call, `oscili($0)`: in an expression (after `=`, `(`, an operator, `if`)
+// or among the arguments of a call. At the start of a statement and after the outputs of the classic form
+// (`aout osc|`) both forms are valid, so the name is inserted alone.
+fn expects_call(src: &CompletionSources, ctx: &CursorContext) -> bool {
+    // the name is being edited before its parentheses
+    let after = src.text[ctx.offset..].trim_start_matches(is_word_char);
+    if after.starts_with('(') {
+        return false;
+    }
+    let before = ctx.before_prefix.trim_end();
+    match before.chars().last() {
+        None => false,
+        Some('=' | '(' | '[' | '+' | '-' | '*' | '/' | '%' | '^' | '?' | '<' | '>' | '!' | '&' | '|') => true,
+        Some(',') => {
+            let is_opcode = |name: &str| is_udo(src, name)
+                || src.references.opcodes_data.as_ref().is_some_and(|o| o.contains_key(name));
+            open_brackets(before) || signature_help::call_at(ctx.before_prefix, &is_opcode).is_some()
+        },
+        Some(_) => {
+            let last_word = before.rsplit(|c: char| !is_word_char(c)).next().unwrap_or("");
+            EXPRESSION_KEYWORDS.contains(&last_word)
+        }
+    }
+}
+
+// `name($0)`, and the signature help opened inside the parentheses
+fn call_item(item: &mut CompletionItem, name: &str) {
+    item.insert_text = Some(format!("{}($0)", name));
+    item.insert_text_format = Some(InsertTextFormat::SNIPPET);
+    item.command = Some(Command {
+        title: "Signature help".to_string(),
+        command: "editor.action.triggerParameterHints".to_string(),
+        arguments: None
+    });
+}
+
+fn udo_items(src: &CompletionSources, prefix: &str, as_call: bool, items: &mut Vec<CompletionItem>, seen: &mut HashSet<String>) {
     let local = src.user_definitions.user_defined_opcodes
         .iter()
         .map(|(name, udo)| (name, udo, "User-defined opcode".to_string()));
@@ -302,18 +364,20 @@ fn udo_items(src: &CompletionSources, prefix: &str, items: &mut Vec<CompletionIt
         if !matches_prefix(name, prefix) || !seen.insert(name.clone()) {
             continue;
         }
-        items.push(CompletionItem {
+        let mut item = CompletionItem {
             label: name.clone(),
             kind: Some(CompletionItemKind::FUNCTION),
             detail: Some(udo.signature.clone()),
             documentation: Some(Documentation::String(documentation)),
             sort_text: Some(format!("1{}", name)),
             ..Default::default()
-        });
+        };
+        if as_call { call_item(&mut item, name); }
+        items.push(item);
     }
 }
 
-fn opcode_items(src: &CompletionSources, prefix: &str, items: &mut Vec<CompletionItem>, seen: &mut HashSet<String>) {
+fn opcode_items(src: &CompletionSources, prefix: &str, as_call: bool, items: &mut Vec<CompletionItem>, seen: &mut HashSet<String>) {
     let Some(opcodes) = src.references.opcodes_data.as_ref() else { return };
     // plugin name -> edit that declares it (None: declared, or not a .csd), computed once per plugin
     let mut declarations: HashMap<String, Option<TextEdit>> = HashMap::new();
@@ -338,7 +402,7 @@ fn opcode_items(src: &CompletionSources, prefix: &str, items: &mut Vec<Completio
             Some(edit)
         });
 
-        items.push(CompletionItem {
+        let mut item = CompletionItem {
             label: name.clone(),
             kind: Some(if is_snippet { CompletionItemKind::SNIPPET } else { CompletionItemKind::FUNCTION }),
             detail: Some(data.prefix.clone()),
@@ -348,7 +412,10 @@ fn opcode_items(src: &CompletionSources, prefix: &str, items: &mut Vec<Completio
             sort_text: Some(format!("2{}", name)),
             additional_text_edits: declaration.map(|edit| vec![edit]),
             ..Default::default()
-        });
+        };
+        // snippets (templates) keep their own body
+        if as_call && !is_snippet { call_item(&mut item, name); }
+        items.push(item);
     }
 }
 
@@ -614,8 +681,9 @@ pub fn complete(src: &CompletionSources, pos: &Position, context: Option<&Comple
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     variable_items(src, &scope, &ctx, &mut items);
-    udo_items(src, ctx.prefix, &mut items, &mut seen);
-    opcode_items(src, ctx.prefix, &mut items, &mut seen);
+    let as_call = expects_call(src, &ctx);
+    udo_items(src, ctx.prefix, as_call, &mut items, &mut seen);
+    opcode_items(src, ctx.prefix, as_call, &mut items, &mut seen);
     keyword_items(ctx.prefix, &mut items);
     Some(items)
 }
@@ -745,6 +813,56 @@ mod tests {
 
     fn invoked(file_name: &str, marked: &str) -> Option<Vec<String>> {
         labels(file_name, marked, CompletionTriggerKind::INVOKED)
+    }
+
+    fn oscili_item(file_name: &str, marked: &str) -> CompletionItem {
+        let (d, pos) = doc(file_name, marked);
+        let included = HashMap::new();
+        let src = CompletionSources {
+            text: &d.text, tree: &d.tree, uri: &d.uri, doc_type: &d.doc_type,
+            user_definitions: &d.definitions, typed_vars: &d.typed_vars,
+            included_udo_files: &included, references: &d.references, plugins: &HashMap::new()
+        };
+        complete(&src, &pos, None).unwrap().into_iter().find(|i| i.label == "oscili").unwrap()
+    }
+
+    fn inserted(line: &str) -> String {
+        oscili_item("a.orc", &format!("instr 1\n{}\nendin\n", line)).insert_text.unwrap()
+    }
+
+    #[test]
+    fn opcode_in_an_expression_is_completed_as_a_call() {
+        for line in [
+            "  aout = osc|", "  aout:a = osc|", "  out(osc|", "  aout = 0.5 * osc|", "  if osc|",
+            "  kx = abs(1, osc|", "  aout oscili 0.5, osc|", "  kArr[osc|"
+        ] {
+            assert_eq!(inserted(line), "oscili($0)", "{line}");
+        }
+        let item = oscili_item("a.orc", "instr 1\n  aout = osc|\nendin\n");
+        assert_eq!(item.insert_text_format, Some(InsertTextFormat::SNIPPET));
+        assert_eq!(item.command.unwrap().command, "editor.action.triggerParameterHints");
+    }
+
+    #[test]
+    fn opcode_as_a_statement_keeps_the_name() {
+        for line in ["  osc|", "  aout osc|", "  aL, osc|", "  aout = osc|(0.5, 440)", "  aout = osc|ili(0.5)"] {
+            assert_eq!(inserted(line), "oscili", "{line}");
+        }
+        let item = oscili_item("a.orc", "instr 1\n  aout osc|\nendin\n");
+        assert!(item.command.is_none());
+    }
+
+    #[test]
+    fn udo_in_an_expression_is_completed_as_a_call() {
+        let (d, pos) = doc("a.orc", "opcode MyOsc(kamp:k):a\n  xout oscili(kamp, 440)\nendop\ninstr 1\n  aout = MyO|\nendin\n");
+        let included = HashMap::new();
+        let src = CompletionSources {
+            text: &d.text, tree: &d.tree, uri: &d.uri, doc_type: &d.doc_type,
+            user_definitions: &d.definitions, typed_vars: &d.typed_vars,
+            included_udo_files: &included, references: &d.references, plugins: &HashMap::new()
+        };
+        let item = complete(&src, &pos, None).unwrap().into_iter().find(|i| i.label == "MyOsc").unwrap();
+        assert_eq!(item.insert_text.as_deref(), Some("MyOsc($0)"));
     }
 
     #[test]

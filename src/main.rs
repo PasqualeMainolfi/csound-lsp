@@ -7,6 +7,7 @@ mod resolve_udos;
 mod resolve_plugins;
 mod resolve_cabbage;
 mod code_action;
+mod signature_help;
 
 use tower_lsp::{ LspService, Server };
 use server::Backend;
