@@ -7,7 +7,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::{
     collections::{ HashMap, HashSet },
-    path::Path
+    path::{ Path, PathBuf }
 };
 use tower_lsp::lsp_types::{
     Command,
@@ -66,7 +66,7 @@ pub struct CompletionSources<'a> {
     pub doc_type: &'a TreeType,
     pub user_definitions: &'a UserDefinitions,
     pub typed_vars: &'a HashMap<String, String>,
-    pub included_udo_files: &'a HashMap<String, UdoFile>,
+    pub included_udo_files: &'a HashMap<PathBuf, UdoFile>,
     pub references: &'a CsoundJsonData,
     // opcode -> installed plugin: choosing one of its opcodes also declares the plugin in <CsMeta>
     pub plugins: &'a HashMap<String, CsoundPlugin>

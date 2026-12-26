@@ -2,7 +2,7 @@
 
 use crate::resolve_plugins::{ self, CsMetaError, CsMetaPlugin };
 use crate::utils::{ self, CLOSE_BLOCKS, OMACROS, OPEN_BLOCKS, OPENER, SEMANTIC_TOKENS };
-use crate::resolve_udos::UdoFile;
+use crate::resolve_udos;
 use crate::assets;
 use regex::{ Regex, Captures };
 use ropey::Rope;
@@ -178,7 +178,12 @@ pub struct NodeCollects<'a> {
     pub udt: HashSet<String>,
     pub typed_vars: HashMap<String, String>,
     pub user_definitions: UserDefinitions,
-    pub included_udo_files: HashMap<String, UdoFile>,
+    // folder of the document, None when it is not saved yet
+    pub doc_dir: Option<PathBuf>,
+    // paths of the #include lines, as written
+    pub included_udo_files: Vec<String>,
+    // --env:INCDIR arguments of <CsOptions>
+    pub incdir_flags: Vec<String>,
     pub flags: HashMap<String, Node<'a>>,
     // (flag, value) of the <CsOptions> flags that load plugins, e.g. ("--opcode-lib", "a.dylib,b.dylib")
     pub plugin_flags: Vec<(String, String)>,
@@ -199,7 +204,9 @@ impl<'a> NodeCollects<'a> {
             udt: plugin_types.keys().cloned().collect(),
             typed_vars: HashMap::new(),
             user_definitions,
-            included_udo_files: HashMap::new(),
+            doc_dir: None,
+            included_udo_files: Vec::new(),
+            incdir_flags: Vec::new(),
             flags: HashMap::new(),
             plugin_flags: Vec::new(),
             csmeta_plugins: Vec::new(),
@@ -939,6 +946,16 @@ fn valid_modern_udo_signature_type<'a>(type_identifier: &String, type_node: Node
     }
 }
 
+// The path of an #include line. Csound accepts any extension: .udo, .orc, .inc, none.
+pub fn included_path(include: Node, text: &String) -> Option<String> {
+    let file = get_node_name(include.child_by_field_name("included_file")?, text)?;
+    let file = file
+        .trim_start_matches(&['<', '"'][..])
+        .trim_end_matches(&['>', '"'][..])
+        .trim();
+    (!file.is_empty()).then(|| file.to_string())
+}
+
 pub fn iterate_tree<'a>(tree: &'a Tree, text: &String, uri: &Url) -> NodeCollects<'a> {
     iterate_tree_with_types(tree, text, uri, &HashMap::new())
 }
@@ -957,6 +974,8 @@ pub fn iterate_tree_with_types<'a>(
     let mut flag_cabbage_start = 0;
     let mut flag_cabbage_ara_start = 0;
 
+    nodes_to_diagnostics.doc_dir = uri.to_file_path().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut tested_macros: HashSet<String> = HashSet::new();
     while let Some(node) = to_visit.pop() {
         // check opcodes
         if is_opcode_call(node) {
@@ -1008,6 +1027,7 @@ pub fn iterate_tree_with_types<'a>(
                     pk == "struct_definition"       ||
                     pk == "macro_args"              ||
                     pk == "flag_content"            ||
+                    pk == "ifdef_directive"         ||
                     pk == "instrument_definition"   ||
                     (pk == "struct_access"    && p.child_by_field_name("struct_member").map(|m| m.id() == node.id()).unwrap_or(false)) ||
                     (pk == "opcode_statement" && p.child_by_field_name("op").map(|op| op.id() == node.id()).unwrap_or(false))          ||
@@ -1070,6 +1090,14 @@ pub fn iterate_tree_with_types<'a>(
                  }
             }
             // check macros
+            "ifdef_directive" => {
+                // the name may be undefined, that is what the directive asks
+                let mut cursor = node.walk();
+                let name = node.children(&mut cursor).find(|c| c.kind() == "identifier");
+                if let Some(name) = name.and_then(|n| get_node_name(n, text)) {
+                    tested_macros.insert(name);
+                }
+            },
             "macro_define" => {
                 if let Some(macro_name) = node.child_by_field_name("macro_name") {
                     if let Some(macro_name_text) = get_node_name(macro_name, &text) {
@@ -1189,24 +1217,7 @@ pub fn iterate_tree_with_types<'a>(
                     }
                 }
             },
-            "include_directive" => {
-                if let Some(c) = node.child_by_field_name("included_file") {
-                    if let Some(ifile) = get_node_name(c, &text) {
-
-                        let fpath = ifile
-                            .trim_start_matches(&['<', '"'][..])
-                            .trim_end_matches(&['>', '"'][..])
-                            .to_string();
-
-                        let pfile = Path::new(fpath.trim());
-                        if pfile.extension().and_then(|e| e.to_str()) == Some("udo") {
-                            nodes_to_diagnostics.included_udo_files
-                                .entry(pfile.to_string_lossy().to_string())
-                                .or_insert_with(|| UdoFile::new(&pfile, uri.clone()));
-                        }
-                    }
-                }
-            },
+            "include_directive" => nodes_to_diagnostics.included_udo_files.extend(included_path(node, text)),
             "control_statement" => {
                 let mut c = node.walk();
                 let control_kind = node
@@ -1277,6 +1288,7 @@ pub fn iterate_tree_with_types<'a>(
                 }
             },
             "options_block" => {
+                nodes_to_diagnostics.incdir_flags.extend(resolve_udos::incdir_flags(&text[node.byte_range()]));
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
                     if child.kind() == "flag_content" {
@@ -1400,6 +1412,14 @@ pub fn iterate_tree_with_types<'a>(
             if let Some(c) = node.child(i) {
                 to_visit.push(c);
             }
+        }
+    }
+
+    // a macro tested by #ifdef or #ifndef is used, even when the #define comes later (include guards)
+    let user_definitions = &mut nodes_to_diagnostics.user_definitions;
+    for scope in user_definitions.local_defined_vars.values_mut().chain([&mut user_definitions.global_defined_vars]) {
+        for name in &tested_macros {
+            if let Some(var) = scope.get_mut(name) { var.is_unused = false; }
         }
     }
 
@@ -2181,12 +2201,11 @@ mod tests {
 
     #[test]
     fn include_in_unsaved_document_does_not_panic() {
-        let text = "#include \"lib.udo\"\ninstr 1\nendin\n".to_string();
+        let text = "#include \"lib.udo\"\n#include \"defs.inc\"\n#include \"noext\"\ninstr 1\nendin\n".to_string();
         let parsed = parse_doc(&text, None);
         let nodes = iterate_tree(&parsed.tree, &text, &Url::parse("untitled:Untitled-1").unwrap());
-        let file = nodes.included_udo_files.values().next().unwrap();
-        assert_eq!(file.path, PathBuf::from("lib.udo"));
-        assert!(file.content.is_none());
+        assert_eq!(nodes.included_udo_files, vec!["lib.udo", "defs.inc", "noext"]);
+        assert!(nodes.doc_dir.is_none());
     }
 
     #[test]
@@ -2249,5 +2268,17 @@ mod tests {
         let nodes = iterate_tree_with_types(&parsed.tree, &text, &Url::parse("file:///test.orc").unwrap(), &types);
         assert!(nodes.udt.contains("NoteTuplet"));
         assert!(nodes.user_definitions.user_defined_types["NoteTuplet"].from_plugin);
+    }
+
+    #[test]
+    fn include_guard_is_not_an_error() {
+        let text = "#ifndef MY_GUARD\n#define MY_GUARD ##\n\nopcode Half(x:i):i\n  xout(x * 0.5)\nendop\n\n#endif\n\ninstr 1\n  print Half(1)\n  #ifdef NEVER_DEFINED\n    prints \"a\"\n  #end\nendin\n".to_string();
+        let parsed = parse_doc(&text, None);
+        let nodes = iterate_tree(&parsed.tree, &text, &Url::parse("file:///test.orc").unwrap());
+
+        assert!(!parsed.tree.root_node().has_error());
+        assert!(nodes.user_definitions.undefined_vars.is_empty(), "the tested name may be undefined");
+        assert!(!nodes.user_definitions.unused_vars.iter().any(|var| var.var_name == "MY_GUARD"));
+        assert!(nodes.user_definitions.user_defined_opcodes.contains_key("Half"));
     }
 }

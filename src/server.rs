@@ -43,7 +43,7 @@ pub struct CurrentDocument {
     pub tree: Tree,
     pub user_definitions: parser::UserDefinitions,
     pub cached_typed_vars: HashMap<String, String>,
-    pub cached_included_udo_files: HashMap<String, resolve_udos::UdoFile>,
+    pub cached_included_udo_files: HashMap<PathBuf, resolve_udos::UdoFile>,
     // behind a mutex so that read-only requests (semantic tokens) can use them
     pub internal_parsers: Mutex<parser::InternalParsers>,
     // --opcode-lib / --opcode-dir of its <CsOptions>, with the paths resolved
@@ -211,13 +211,15 @@ impl ListingKey {
 pub struct CsoundSettings {
     pub executable: String,
     pub plugin_args: Vec<String>,
+    // --env:INCDIR arguments of playArgs
+    pub incdir_flags: Vec<String>,
     // folder of a custom CabbageApp build (vscabbage `cabbage.pathToCabbageBinary`)
     pub cabbage_binary_dir: Option<PathBuf>
 }
 
 impl Default for CsoundSettings {
     fn default() -> Self {
-        Self { executable: "csound".to_string(), plugin_args: Vec::new(), cabbage_binary_dir: None }
+        Self { executable: "csound".to_string(), plugin_args: Vec::new(), incdir_flags: Vec::new(), cabbage_binary_dir: None }
     }
 }
 
@@ -233,6 +235,7 @@ impl CsoundSettings {
         if let Some(args) = csound.get("playArgs").and_then(Value::as_array) {
             let args: Vec<String> = args.iter().filter_map(Value::as_str).map(str::to_string).collect();
             settings.plugin_args = resolve_plugins::plugin_args_from_cli(&args);
+            settings.incdir_flags = args.into_iter().filter(|arg| arg.starts_with(resolve_udos::INCDIR_FLAG)).collect();
         }
         settings
     }
@@ -512,7 +515,10 @@ impl Backend {
     // Re-analyses a document after it has been (re)parsed and publishes its diagnostics.
     async fn analyze_document(&self, uri: Url) {
         // read before the document lock: other tasks take these locks first and then the documents one
-        let settings_plugin_args = self.settings.read().await.plugin_args.clone();
+        let (settings_plugin_args, settings_incdir_flags) = {
+            let settings = self.settings.read().await;
+            (settings.plugin_args.clone(), settings.incdir_flags.clone())
+        };
         let installed_plugin_names: Option<HashSet<String>> = match self.installed_plugins.read().await.as_ref() {
             Some(installed) => {
                 let mut names: HashSet<String> = installed.keys().map(|k| code_action::plugin_name_from_lib(k)).collect();
@@ -539,7 +545,7 @@ impl Backend {
             let nodes_to_diagnostics = parser::iterate_tree_with_types(&doc.tree, &text, &uri, &known_types(&jr, &plugin_types, cabbage.as_ref()));
             doc.cached_typed_vars = nodes_to_diagnostics.typed_vars;
             doc.user_definitions = nodes_to_diagnostics.user_definitions;
-            let doc_dir = uri.to_file_path().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+            let doc_dir = nodes_to_diagnostics.doc_dir;
             doc.plugin_args = resolve_plugins::plugin_args_from_options(&nodes_to_diagnostics.plugin_flags, doc_dir.as_deref());
 
             for (flag, flag_node) in nodes_to_diagnostics.flags.iter().filter(|_| resources_ready) {
@@ -572,28 +578,19 @@ impl Backend {
                 }
             }
 
-            // self.client.log_message(MessageType::INFO, format!("[INCLUDED UDO]: {:?}", nodes_to_diagnostics.included_udo_files)).await;
-            for (ufile_path, ufile) in nodes_to_diagnostics.included_udo_files.iter() {
-                let parsers = doc.internal_parsers.get_mut().unwrap_or_else(|e| e.into_inner());
-                let entry = doc.cached_included_udo_files
-                    .entry(ufile_path.clone())
-                    .or_insert_with(|| ufile.clone());
-
-                // the file is read again only when it changes on disk
-                if entry.refresh() {
-                    if let Err(e) = entry.iterate_included_udo_file(&mut parsers.csound_parser) {
-                        self.client.log_message(MessageType::WARNING, format!("[WARNING]: {}", e)).await
-                    }
-                }
+            let includes = &nodes_to_diagnostics.included_udo_files;
+            let include_dirs = if includes.is_empty() {
+                Vec::new()
+            } else {
+                resolve_udos::include_dirs(&settings_incdir_flags, &nodes_to_diagnostics.incdir_flags, doc_dir.as_deref())
+            };
+            let parsers = doc.internal_parsers.get_mut().unwrap_or_else(|e| e.into_inner());
+            let errors = resolve_udos::refresh_included_files(
+                &mut doc.cached_included_udo_files, includes, doc_dir.as_deref(), &include_dirs, &mut parsers.csound_parser
+            );
+            for e in errors {
+                self.client.log_message(MessageType::WARNING, format!("[WARNING]: {}", e)).await
             }
-
-            let ufile_to_remove = doc.cached_included_udo_files
-                .keys()
-                .filter(|k| !&nodes_to_diagnostics.included_udo_files.contains_key(*k))
-                .cloned()
-                .collect::<Vec<String>>();
-
-            for p in ufile_to_remove { doc.cached_included_udo_files.remove(&p); }
 
             for var in &doc.user_definitions.unused_vars {
                 if let Some(finded_node) = doc.tree.root_node()
@@ -644,12 +641,10 @@ impl Backend {
                     }
 
                     for node_range in &var.references {
-                        let mut pflag = false;
-                        if parent_finded_kind == "macro_usage" {
-                            pflag = doc.cached_included_udo_files
-                                .values()
-                                .any(|v| v.macro_list.contains(&var.var_name));
-                        }
+                        let is_macro = parent_finded_kind == "macro_usage";
+                        let pflag = doc.cached_included_udo_files
+                            .values()
+                            .any(|v| if is_macro { &v.macro_list } else { &v.global_list }.contains(&var.var_name));
 
                         if !pflag {
                             let diag = Diagnostic {
@@ -1002,12 +997,15 @@ impl LanguageServer for Backend {
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
         let settings = CsoundSettings::from_json(Some(&params.settings));
+        let incdir_changed;
         let changed = {
             let mut current = self.settings.write().await;
             let changed = *current != settings;
+            incdir_changed = current.incdir_flags != settings.incdir_flags;
             *current = settings;
             changed
         };
+        if incdir_changed { self.analyze_open_documents().await; }
         if changed {
             self.spawn_listing_refresh();
         }
@@ -1494,11 +1492,12 @@ mod tests {
     fn settings_keep_the_executable_and_the_plugin_flags() {
         let json = serde_json::json!({ "csound": {
             "executable": "/opt/csound/bin/csound",
-            "playArgs": ["-odac", "--opcode-lib=/a/x.dylib"]
+            "playArgs": ["-odac", "--opcode-lib=/a/x.dylib", "--env:INCDIR+=/lib"]
         }});
         let settings = CsoundSettings::from_json(Some(&json));
         assert_eq!(settings.executable, "/opt/csound/bin/csound");
         assert_eq!(settings.plugin_args, vec!["--opcode-lib=/a/x.dylib".to_string()]);
+        assert_eq!(settings.incdir_flags, vec!["--env:INCDIR+=/lib".to_string()]);
 
         let defaults = CsoundSettings::from_json(Some(&serde_json::json!({ "isOnWeb": false })));
         assert_eq!(defaults, CsoundSettings::default());
